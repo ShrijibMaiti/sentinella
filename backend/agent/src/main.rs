@@ -5,8 +5,10 @@ use std::time::Duration;
 use chrono::Utc;
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use sentinella_agent::control::{connect, heartbeat};
+use sentinella_agent::discovery;
 use sentinella_agent::scope::ScopeStore;
 use sentinella_crypto::signing::PublicKey;
+use tokio::sync::watch;
 use tonic::transport::{Certificate, Endpoint, Identity};
 use tracing::{info, warn};
 
@@ -36,22 +38,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut store = ScopeStore::open(dir.join("scope.signed"), key)?;
     let cert_pem = read("cert.pem")?;
     let certificate = CertificateDer::from_pem_slice(&cert_pem)?;
-    let mut client = connect(
+    let client = connect(
         Endpoint::from_shared(url.clone())?,
         Certificate::from_pem(read("ca.pem")?),
         Identity::from_pem(&cert_pem, read("key.pem")?),
     )?;
 
     log_scope(&store, &certificate);
-    let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-    loop {
-        interval.tick().await;
-        match heartbeat(&mut client, &mut store).await {
-            Ok(true) => log_scope(&store, &certificate),
-            Ok(false) => {}
-            Err(error) => warn!(?error, "heartbeat failed, keeping the current scope"),
+    let (scopes, receiver) = watch::channel(store.current().cloned());
+    let heartbeats = {
+        let (mut client, certificate) = (client.clone(), certificate.clone());
+        async move {
+            let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            loop {
+                interval.tick().await;
+                match heartbeat(&mut client, &mut store).await {
+                    Ok(true) => {
+                        log_scope(&store, &certificate);
+                        scopes.send_replace(store.current().cloned());
+                    }
+                    Ok(false) => {}
+                    Err(error) => warn!(?error, "heartbeat failed, keeping the current scope"),
+                }
+            }
         }
-    }
+    };
+    tokio::join!(heartbeats, discovery::run(receiver, certificate, client));
+    Ok(())
 }
 
 fn log_scope(store: &ScopeStore, certificate: &CertificateDer<'_>) {

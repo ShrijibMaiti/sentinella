@@ -1046,7 +1046,10 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "sentinella-agent"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "chrono",
+ "libc",
+ "memchr",
  "prost",
  "rcgen",
  "rustls",
@@ -1057,10 +1060,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
