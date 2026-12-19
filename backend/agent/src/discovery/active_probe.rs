@@ -354,7 +354,15 @@ fn list(values: &[u16]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
-fn key_exchange(group: u16) -> Option<Crypto> {
+pub(super) fn is_rsa_key_transport(suite: u16) -> bool {
+    RSA.contains(&suite)
+}
+
+pub(super) fn is_dhe(suite: u16) -> bool {
+    DHE_RSA.contains(&suite) || DHE_DSS.contains(&suite)
+}
+
+pub(super) fn key_exchange(group: u16) -> Option<Crypto> {
     let (_, primitive, parameter) = GROUPS.iter().find(|(id, ..)| *id == group)?;
     Some(Crypto {
         primitive: *primitive,
@@ -549,10 +557,10 @@ impl LegacyAnswer {
 }
 
 /// Reads length-prefixed fields. `None` means the server sent something malformed.
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+    pub(super) fn take(&mut self, length: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(length)?;
         self.0 = rest;
         Some(taken)
@@ -567,11 +575,11 @@ impl<'a> Reader<'a> {
         self.take(1).map(|b| b[0])
     }
 
-    fn u16(&mut self) -> Option<u16> {
+    pub(super) fn u16(&mut self) -> Option<u16> {
         self.take(2).map(|b| u16::from_be_bytes([b[0], b[1]]))
     }
 
-    fn vec8(&mut self) -> Option<&'a [u8]> {
+    pub(super) fn vec8(&mut self) -> Option<&'a [u8]> {
         let length = self.number(1)?;
         self.take(length)
     }
