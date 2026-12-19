@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 aho-corasick = "1.1.5"
+aya = "0.16.0"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
 libc = "0.2"
 memchr = "2.8.4"
