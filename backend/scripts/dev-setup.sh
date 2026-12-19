@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Creates throwaway certificates and a signed scope in backend/.dev for running locally.
+# Needs OpenSSL 3.5 or newer for ML-DSA.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+rm -rf .dev
+mkdir -p .dev/control-plane .dev/agent
+
+openssl req -x509 -newkey ml-dsa-65 -noenc -days 30 -subj "/CN=Sentinella dev CA" \
+  -keyout .dev/ca.key -out .dev/ca.pem
+
+issue() { # <directory> <dns name>
+  openssl req -x509 -newkey ml-dsa-65 -noenc -days 30 -subj "/CN=$2" \
+    -CA .dev/ca.pem -CAkey .dev/ca.key \
+    -addext "subjectAltName=DNS:$2" -addext "basicConstraints=critical,CA:FALSE" \
+    -keyout ".dev/$1/key.pem" -out ".dev/$1/cert.pem"
+  cp .dev/ca.pem ".dev/$1/"
+}
+issue control-plane localhost
+issue agent agent.dev.test
+
+cat > .dev/manifest.json <<JSON
+{
+  "version": 1,
+  "issued_at": "$(date -u +%FT%TZ)",
+  "expires_at": "$(date -u -d '+7 days' +%FT%TZ)",
+  "hosts": [
+    {
+      "host_id": "$(cat /proc/sys/kernel/random/uuid)",
+      "fqdn": "agent.dev.test",
+      "subnet": null,
+      "addresses": ["127.0.0.1"],
+      "services": [{ "port": 8443, "proto": "tcp" }],
+      "scan_paths": ["/usr/sbin"]
+    }
+  ]
+}
+JSON
+scope() { cargo run -q -p sentinella-control-plane --bin sentinella-scope -- "$@"; }
+scope keygen .dev/scope.seed .dev/scope.pub
+scope sign .dev/scope.seed .dev/manifest.json .dev/control-plane/scope.signed
+cp .dev/scope.pub .dev/control-plane/
+cp .dev/scope.pub .dev/agent/
+
+cat <<'MSG'
+Ready. Run these from backend/, in two terminals:
+  cargo run -p sentinella-control-plane --bin sentinella-control-plane -- .dev/control-plane 127.0.0.1:7443
+  cargo run -p sentinella-agent -- .dev/agent https://localhost:7443
+MSG
