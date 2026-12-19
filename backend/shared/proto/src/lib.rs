@@ -4,6 +4,9 @@ pub mod v1 {
     tonic::include_proto!("sentinella.v1");
 }
 
+/// Where every agent serves the `Agent` service, on the addresses its scope entry lists.
+pub const AGENT_PORT: u16 = 7444;
+
 use sentinella_types::{finding, remediation, scope, service};
 
 /// The sender left an enum field unset.

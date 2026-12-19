@@ -109,7 +109,12 @@ message HandshakeEvent {
   bool success = 3;
   optional string group = 4;
   optional string sigalg = 5;
+  // From the client's connection to the end of its handshake, including the one the proxy
+  // makes with the service behind it.
   uint64 latency_us = 6;
+  // With success = false: refused by policy, because the client offered nothing post-quantum.
+  // Anyone can cause these, so they must never trigger a rollback.
+  bool refused = 7;
 }
 
 enum Primitive {

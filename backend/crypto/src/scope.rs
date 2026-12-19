@@ -115,13 +115,21 @@ impl VerifiedScope {
     /// matches no host or, as a wildcard would, more than one. The caller must already have
     /// verified the certificate chain.
     pub fn host_for_certificate(&self, certificate: &CertificateDer<'_>) -> Option<&ScopeEntry> {
-        let certificate = ParsedCertificate::try_from(certificate).ok()?;
-        let mut matches = self.manifest.hosts.iter().filter(|host| {
-            ServerName::try_from(host.fqdn.as_str())
-                .is_ok_and(|name| verify_server_name(&certificate, &name).is_ok())
-        });
+        let hosts = self.manifest.hosts.iter();
+        let mut matches = hosts.filter(|host| is_issued_to(certificate, &host.fqdn));
         let host = matches.next()?;
         matches.next().is_none().then_some(host)
+    }
+}
+
+/// Whether a certificate carries this DNS name or IP address. Says nothing about who signed it.
+pub fn is_issued_to(certificate: &CertificateDer<'_>, name: &str) -> bool {
+    match (
+        ParsedCertificate::try_from(certificate),
+        ServerName::try_from(name),
+    ) {
+        (Ok(certificate), Ok(name)) => verify_server_name(&certificate, &name).is_ok(),
+        _ => false,
     }
 }
 
