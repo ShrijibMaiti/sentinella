@@ -16,6 +16,9 @@ pub struct HandshakeEvent {
     pub group: Option<String>,
     pub sigalg: Option<String>,
     pub latency_us: u64,
+    /// With `success: false`: refused by policy, because the client offered nothing
+    /// post-quantum. Anyone can cause these, so they must never trigger a rollback.
+    pub refused: bool,
 }
 
 /// SSE event `migration.state_changed`. A rollback has `to` earlier than `from`.

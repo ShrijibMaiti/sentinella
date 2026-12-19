@@ -73,10 +73,14 @@ const RSA: &[u16] = &[
     0x009c, 0x009d, 0xc09c, 0xc09d, 0x003c, 0x003d, 0x002f, 0x0035, 0x000a, 0x0005,
 ];
 
+/// Listed as a signature scheme in every ClientHello of an agent's own, so that a proxy does not
+/// report it as a client that failed. From the range for private use, which servers have to ignore.
+pub const PROBE_MARK: u16 = 0xfe5e;
+
 /// Everything, including what nobody should still use. Only offered, never relied on.
 const HELLO_SCHEMES: &[u16] = &[
     0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b, 0x0807, 0x0808, 0x0904,
-    0x0905, 0x0906, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201, 0x0402, 0x0202,
+    0x0905, 0x0906, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201, 0x0402, 0x0202, PROBE_MARK,
 ];
 /// One entry per certificate type a server could hold side by side.
 const CERTIFICATE_KINDS: &[&[SignatureScheme]] = &[
@@ -224,10 +228,11 @@ impl Target<'_> {
     /// certificate.
     fn tls13_certificate(
         &self,
-        schemes: Vec<SignatureScheme>,
+        mut schemes: Vec<SignatureScheme>,
     ) -> io::Result<Option<(SignatureScheme, CertificateDer<'static>)>> {
         let mut provider = aws_lc_rs::default_provider();
         provider.kx_groups = aws_lc_rs::ALL_KX_GROUPS.to_vec();
+        schemes.push(SignatureScheme::Unknown(PROBE_MARK));
         let recorder = Arc::new(Recorder {
             schemes,
             certificate: Mutex::new(None),

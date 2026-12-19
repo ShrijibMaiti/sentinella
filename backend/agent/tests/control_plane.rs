@@ -1,22 +1,21 @@
 //! A real agent client against a real control plane, over mTLS on localhost.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{TimeDelta, Utc};
-use rcgen::{
-    BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
-    PKCS_ML_DSA_65,
-};
-use rustls::pki_types::CertificateDer;
+use chrono::Utc;
+use common::{entry, scope_key, sign_hosts, verify, Ca, HOST};
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use sentinella_agent::control::{connect, heartbeat, push_findings};
 use sentinella_agent::discovery;
 use sentinella_agent::scope::{OfferError, ScopeStore};
 use sentinella_control_plane::findings::{Discovery, Store};
 use sentinella_control_plane::{authorizer::Authorizer, grpc};
-use sentinella_crypto::scope::{Denied, ScopeError, VerifiedScope};
+use sentinella_crypto::scope::{Denied, ScopeError};
 use sentinella_crypto::signing::SigningKey;
 use sentinella_proto::v1::observation::Kind;
 use sentinella_proto::v1::{
@@ -24,77 +23,13 @@ use sentinella_proto::v1::{
 };
 use sentinella_types::finding::{HowFound, Primitive};
 use sentinella_types::id::service_id;
-use sentinella_types::scope::{ScopeEntry, ScopeManifest, ScopeService, SignedScope};
+use sentinella_types::scope::{ScopeEntry, SignedScope};
 use sentinella_types::service::Proto;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tonic::transport::{Certificate, Endpoint, Identity};
+use tonic::transport::Endpoint;
 use tonic::Code;
 use uuid::Uuid;
-
-const HOST: Uuid = Uuid::from_u128(1);
-
-struct Ca(Issuer<'static, KeyPair>, String);
-
-impl Ca {
-    fn new() -> Self {
-        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let pem = params.self_signed(&key).unwrap().pem();
-        Self(Issuer::new(params, key), pem)
-    }
-
-    fn certificate(&self) -> Certificate {
-        Certificate::from_pem(&self.1)
-    }
-
-    fn issue(&self, name: &str) -> Identity {
-        self.issue_with_der(name).0
-    }
-
-    fn issue_with_der(&self, name: &str) -> (Identity, CertificateDer<'static>) {
-        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
-        let params = CertificateParams::new([name.to_owned()]).unwrap();
-        let certificate = params.signed_by(&key, &self.0).unwrap();
-        let identity = Identity::from_pem(certificate.pem(), key.serialize_pem());
-        (identity, certificate.der().clone())
-    }
-}
-
-fn scope_key() -> SigningKey {
-    SigningKey::from_seed(&[1; 64]).unwrap()
-}
-
-fn entry(port: u16) -> ScopeEntry {
-    ScopeEntry {
-        host_id: HOST,
-        fqdn: "agent.test".to_owned(),
-        subnet: None,
-        addresses: vec![],
-        services: vec![ScopeService {
-            port,
-            proto: Proto::Tcp,
-        }],
-        scan_paths: vec![],
-    }
-}
-
-fn sign_hosts(key: &SigningKey, version: u64, hosts: Vec<ScopeEntry>) -> SignedScope {
-    let now = Utc::now();
-    let manifest = serde_json::to_vec(&ScopeManifest {
-        version,
-        issued_at: now,
-        expires_at: now + TimeDelta::hours(1),
-        hosts,
-    })
-    .unwrap();
-    let signature = key.sign(&manifest).unwrap();
-    SignedScope {
-        manifest,
-        signature,
-    }
-}
 
 fn sign(key: &SigningKey, version: u64, port: u16) -> SignedScope {
     sign_hosts(key, version, vec![entry(port)])
@@ -132,10 +67,6 @@ fn serve(ca: &Ca, signed: SignedScope, listener: TcpListener) -> Arc<MemoryStore
         store.clone(),
     ));
     store
-}
-
-fn verify(signed: SignedScope) -> VerifiedScope {
-    VerifiedScope::verify(signed, &scope_key().public_key()).unwrap()
 }
 
 fn endpoint(addr: SocketAddr) -> Endpoint {
