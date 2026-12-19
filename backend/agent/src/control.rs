@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use sentinella_crypto::install_pqc_only;
 use sentinella_proto::v1::control_plane_client::ControlPlaneClient;
-use sentinella_proto::v1::ScopeRequest;
+use sentinella_proto::v1::{Ack, Observation, ScopeRequest};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Error, Identity};
+use tonic::Status;
 
 use crate::scope::ScopeStore;
 
@@ -35,4 +36,22 @@ pub async fn heartbeat(
         .await?
         .into_inner();
     Ok(store.offer(signed.into())?)
+}
+
+/// Small enough that storing one batch fits well within the request timeout.
+const BATCH: usize = 500;
+
+/// Safe to repeat after a failure: the control plane derives IDs from the content.
+pub async fn push_findings(
+    client: &mut ControlPlaneClient<Channel>,
+    observations: &[Observation],
+) -> Result<Ack, Status> {
+    let mut total = Ack::default();
+    for batch in observations.chunks(BATCH) {
+        let stream = tokio_stream::iter(batch.to_vec());
+        let ack = client.push_findings(stream).await?.into_inner();
+        total.accepted += ack.accepted;
+        total.rejected += ack.rejected;
+    }
+    Ok(total)
 }

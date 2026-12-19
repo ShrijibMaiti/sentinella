@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use prost::Message;
-use sentinella_control_plane::{authorizer::Authorizer, grpc};
+use sentinella_control_plane::{authorizer::Authorizer, findings::LogStore, grpc};
 use sentinella_crypto::{scope::VerifiedScope, signing::PublicKey};
 use sentinella_proto::v1;
 use tokio::net::TcpListener;
@@ -39,6 +39,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         addr = %listener.local_addr()?, scope_version = manifest.version,
         hosts = manifest.hosts.len(), expires_at = %manifest.expires_at, "control plane ready"
     );
-    grpc::serve(listener, ca, identity, Arc::new(Authorizer::new(scope))).await?;
+    grpc::serve(
+        listener,
+        ca,
+        identity,
+        Arc::new(Authorizer::new(scope)),
+        Arc::new(LogStore),
+    )
+    .await?;
     Ok(())
 }

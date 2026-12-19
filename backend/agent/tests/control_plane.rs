@@ -2,19 +2,32 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{TimeDelta, Utc};
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ML_DSA_65};
-use sentinella_agent::control::{connect, heartbeat};
+use rcgen::{
+    BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
+    PKCS_ML_DSA_65,
+};
+use rustls::pki_types::CertificateDer;
+use sentinella_agent::control::{connect, heartbeat, push_findings};
+use sentinella_agent::discovery;
 use sentinella_agent::scope::{OfferError, ScopeStore};
+use sentinella_control_plane::findings::{Discovery, Store};
 use sentinella_control_plane::{authorizer::Authorizer, grpc};
 use sentinella_crypto::scope::{Denied, ScopeError, VerifiedScope};
 use sentinella_crypto::signing::SigningKey;
+use sentinella_proto::v1::observation::Kind;
+use sentinella_proto::v1::{self, Observation, ObservedFinding, ObservedService, ServiceKey};
+use sentinella_types::finding::{HowFound, Primitive};
+use sentinella_types::id::service_id;
 use sentinella_types::scope::{ScopeEntry, ScopeManifest, ScopeService, SignedScope};
 use sentinella_types::service::Proto;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tonic::transport::{Certificate, Endpoint, Identity};
+use tonic::Code;
 use uuid::Uuid;
 
 const HOST: Uuid = Uuid::from_u128(1);
@@ -35,12 +48,15 @@ impl Ca {
     }
 
     fn issue(&self, name: &str) -> Identity {
+        self.issue_with_der(name).0
+    }
+
+    fn issue_with_der(&self, name: &str) -> (Identity, CertificateDer<'static>) {
         let key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
         let params = CertificateParams::new([name.to_owned()]).unwrap();
-        Identity::from_pem(
-            params.signed_by(&key, &self.0).unwrap().pem(),
-            key.serialize_pem(),
-        )
+        let certificate = params.signed_by(&key, &self.0).unwrap();
+        let identity = Identity::from_pem(certificate.pem(), key.serialize_pem());
+        (identity, certificate.der().clone())
     }
 }
 
@@ -48,23 +64,27 @@ fn scope_key() -> SigningKey {
     SigningKey::from_seed(&[1; 64]).unwrap()
 }
 
-fn sign(key: &SigningKey, version: u64, port: u16) -> SignedScope {
+fn entry(port: u16) -> ScopeEntry {
+    ScopeEntry {
+        host_id: HOST,
+        fqdn: "agent.test".to_owned(),
+        subnet: None,
+        addresses: vec![],
+        services: vec![ScopeService {
+            port,
+            proto: Proto::Tcp,
+        }],
+        scan_paths: vec![],
+    }
+}
+
+fn sign_hosts(key: &SigningKey, version: u64, hosts: Vec<ScopeEntry>) -> SignedScope {
     let now = Utc::now();
     let manifest = serde_json::to_vec(&ScopeManifest {
         version,
         issued_at: now,
         expires_at: now + TimeDelta::hours(1),
-        hosts: vec![ScopeEntry {
-            host_id: HOST,
-            fqdn: "agent.test".to_owned(),
-            subnet: None,
-            addresses: vec![],
-            services: vec![ScopeService {
-                port,
-                proto: Proto::Tcp,
-            }],
-            scan_paths: vec![],
-        }],
+        hosts,
     })
     .unwrap();
     let signature = key.sign(&manifest).unwrap();
@@ -74,18 +94,46 @@ fn sign(key: &SigningKey, version: u64, port: u16) -> SignedScope {
     }
 }
 
-async fn start(ca: &Ca, signed: SignedScope) -> SocketAddr {
-    let scope = VerifiedScope::verify(signed, &scope_key().public_key()).unwrap();
+fn sign(key: &SigningKey, version: u64, port: u16) -> SignedScope {
+    sign_hosts(key, version, vec![entry(port)])
+}
+
+#[derive(Default)]
+struct MemoryStore(Mutex<Vec<Discovery>>);
+
+#[tonic::async_trait]
+impl Store for MemoryStore {
+    async fn record(
+        &self,
+        discovery: Discovery,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.0.lock().unwrap().push(discovery);
+        Ok(())
+    }
+}
+
+async fn start(ca: &Ca, signed: SignedScope) -> (SocketAddr, Arc<MemoryStore>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    (addr, serve(ca, signed, listener))
+}
+
+fn serve(ca: &Ca, signed: SignedScope, listener: TcpListener) -> Arc<MemoryStore> {
+    let scope = verify(signed);
     let authorizer = Arc::new(Authorizer::new(scope));
+    let store = Arc::new(MemoryStore::default());
     tokio::spawn(grpc::serve(
         listener,
         ca.certificate(),
         ca.issue("localhost"),
         authorizer,
+        store.clone(),
     ));
-    addr
+    store
+}
+
+fn verify(signed: SignedScope) -> VerifiedScope {
+    VerifiedScope::verify(signed, &scope_key().public_key()).unwrap()
 }
 
 fn endpoint(addr: SocketAddr) -> Endpoint {
@@ -99,7 +147,7 @@ fn open(dir: &Path) -> ScopeStore {
 #[tokio::test]
 async fn agent_fetches_stores_and_enforces_the_scope() {
     let (ca, dir) = (Ca::new(), tempfile::tempdir().unwrap());
-    let addr = start(&ca, sign(&scope_key(), 5, 443)).await;
+    let (addr, _) = start(&ca, sign(&scope_key(), 5, 443)).await;
     let mut client = connect(endpoint(addr), ca.certificate(), ca.issue("agent.test")).unwrap();
     let mut store = open(dir.path());
     assert!(store.current().is_none());
@@ -123,7 +171,7 @@ async fn agent_fetches_stores_and_enforces_the_scope() {
 #[tokio::test]
 async fn control_plane_refuses_certificates_from_another_ca() {
     let (ca, dir) = (Ca::new(), tempfile::tempdir().unwrap());
-    let addr = start(&ca, sign(&scope_key(), 1, 443)).await;
+    let (addr, _) = start(&ca, sign(&scope_key(), 1, 443)).await;
     let stranger = Ca::new().issue("agent.test");
     let mut client = connect(endpoint(addr), ca.certificate(), stranger).unwrap();
     let mut store = open(dir.path());
@@ -155,4 +203,160 @@ fn store_rejects_old_conflicting_and_forged_scopes() {
     std::fs::write(dir.path().join("scope.signed"), b"corrupt").unwrap();
     let key = scope_key().public_key();
     assert!(ScopeStore::open(dir.path().join("scope.signed"), key).is_err());
+}
+
+/// The service discovered is the control plane itself, which is a post-quantum TLS server.
+#[tokio::test]
+async fn agent_discovers_and_reports_once_it_has_a_scope() {
+    let (ca, dir) = (Ca::new(), tempfile::tempdir().unwrap());
+    let key_file = dir.path().join("server.key");
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    std::fs::write(&key_file, key.serialize_pem()).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = ScopeEntry {
+        addresses: vec![addr.ip()],
+        scan_paths: vec![dir.path().to_str().unwrap().to_owned()],
+        ..entry(addr.port())
+    };
+    let signed = sign_hosts(&scope_key(), 1, vec![host]);
+    let store = serve(&ca, signed.clone(), listener);
+    let (identity, certificate) = ca.issue_with_der("agent.test");
+    let client = connect(endpoint(addr), ca.certificate(), identity).unwrap();
+
+    let (scopes, receiver) = watch::channel(None);
+    let agent = tokio::spawn(discovery::run(receiver, certificate, client));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(store.0.lock().unwrap().is_empty());
+
+    scopes.send_replace(Some(verify(signed)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while store.0.lock().unwrap().len() < 4 {
+        assert!(Instant::now() < deadline, "{:?}", store.0.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(scopes);
+    agent.await.unwrap();
+
+    let found = store.0.lock().unwrap();
+    let service = service_id(HOST, addr.port(), Proto::Tcp);
+    assert!(matches!(&found[0], Discovery::Service(s) if s.id == service));
+    let findings: Vec<_> = found[1..]
+        .iter()
+        .map(|discovery| match discovery {
+            Discovery::Finding(f) => (
+                f.primitive,
+                f.parameter.as_deref(),
+                f.service_id,
+                f.location.clone(),
+                f.how_found,
+            ),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let network = format!("agent.test:{}", addr.port());
+    let file = key_file.to_str().unwrap().to_owned();
+    let (probe, scan) = (HowFound::ActiveProbe, HowFound::StaticScan);
+    let expected = [
+        (
+            Primitive::MlDsa,
+            Some("ML-DSA-65"),
+            Some(service),
+            network.clone(),
+            probe,
+        ),
+        (
+            Primitive::X25519Mlkem768,
+            None,
+            Some(service),
+            network,
+            probe,
+        ),
+        (Primitive::Ec, Some("P-256"), None, file, scan),
+    ];
+    assert_eq!(findings, expected);
+}
+
+#[tokio::test]
+async fn control_plane_rejects_reports_outside_the_scope() {
+    let ca = Ca::new();
+    let other = ScopeEntry {
+        host_id: Uuid::from_u128(2),
+        fqdn: "other.test".to_owned(),
+        ..entry(443)
+    };
+    let agent = ScopeEntry {
+        scan_paths: vec!["/srv/app".to_owned()],
+        ..entry(443)
+    };
+    let (addr, store) = start(&ca, sign_hosts(&scope_key(), 1, vec![agent, other])).await;
+    let connect_as = |name| connect(endpoint(addr), ca.certificate(), ca.issue(name)).unwrap();
+    let key = |host: u128, port| ServiceKey {
+        host_id: Uuid::from_u128(host).to_string(),
+        port,
+        proto: v1::Proto::Tcp.into(),
+    };
+    let finding = |host: u128, port: Option<u32>, how: v1::HowFound, location: &str| {
+        let finding = ObservedFinding {
+            host_id: Uuid::from_u128(host).to_string(),
+            service: port.map(|port| key(host, port)),
+            primitive: v1::Primitive::Rsa.into(),
+            parameter: Some("2048".to_owned()),
+            usage: v1::Usage::Signature.into(),
+            location: location.to_owned(),
+            how_found: how.into(),
+        };
+        Observation {
+            kind: Some(Kind::Finding(finding)),
+        }
+    };
+    let service = |host, link: v1::LinkType| Observation {
+        kind: Some(Kind::Service(ObservedService {
+            key: Some(key(host, 443)),
+            link_type: link.into(),
+            tls_library: None,
+            tls_library_version: None,
+        })),
+    };
+    use v1::HowFound::{ActiveProbe, Ebpf, StaticScan, Unspecified};
+
+    let good = [
+        finding(1, Some(443), ActiveProbe, "agent.test:443"),
+        finding(2, Some(443), ActiveProbe, "other.test:443"),
+        finding(1, None, StaticScan, "/srv/app/bin"),
+        service(1, v1::LinkType::Dynamic),
+        service(2, v1::LinkType::Unknown),
+    ];
+    let mut mismatched = finding(1, Some(443), ActiveProbe, "x");
+    if let Some(Kind::Finding(f)) = &mut mismatched.kind {
+        f.service = Some(key(2, 443));
+    }
+    let bad = [
+        finding(1, Some(444), ActiveProbe, "port not in scope"),
+        finding(3, Some(443), ActiveProbe, "host not in scope"),
+        finding(1, Some(70_000), ActiveProbe, "no such port"),
+        finding(1, None, ActiveProbe, "no service"),
+        finding(2, Some(443), Ebpf, "inside another host"),
+        finding(2, None, StaticScan, "/srv/app/bin"),
+        finding(1, None, StaticScan, "/srv/application/bin"),
+        finding(1, Some(443), Unspecified, "x"),
+        finding(1, Some(443), ActiveProbe, ""),
+        finding(1, Some(443), ActiveProbe, &"x".repeat(5000)),
+        mismatched,
+        service(2, v1::LinkType::Dynamic),
+        Observation { kind: None },
+    ];
+    let all: Vec<_> = good.iter().chain(&bad).cloned().collect();
+    let ack = push_findings(&mut connect_as("agent.test"), &all)
+        .await
+        .unwrap();
+    assert_eq!((ack.accepted, ack.rejected), (5, 13));
+    assert_eq!(store.0.lock().unwrap().len(), 5);
+
+    let error = push_findings(&mut connect_as("stranger.test"), &good)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
+    assert_eq!(store.0.lock().unwrap().len(), 5);
 }
