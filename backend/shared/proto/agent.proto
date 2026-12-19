@@ -1,0 +1,173 @@
+syntax = "proto3";
+
+package sentinella.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Both services run over mTLS. The control plane takes the caller's host from its
+// client certificate, never from a message field.
+
+// Served by the control plane, called by agents.
+service ControlPlane {
+  rpc PushFindings(stream Observation) returns (Ack);
+  rpc FetchScope(ScopeRequest) returns (SignedScope);
+}
+
+// Served by each agent, called by the control plane.
+service Agent {
+  rpc ExecuteRemediation(RemediationCmd) returns (RemediationResult);
+  rpc StreamHandshakes(StreamHandshakesRequest) returns (stream HandshakeEvent);
+}
+
+message Observation {
+  oneof kind {
+    ObservedService service = 1;
+    ObservedFinding finding = 2;
+    ObservedConnection connection = 3;
+  }
+}
+
+// host_id is the host observed, which for an active probe may not be the agent's own.
+// The control plane checks it against the scope.
+message ServiceKey {
+  string host_id = 1;
+  uint32 port = 2;
+  Proto proto = 3;
+}
+
+message ObservedService {
+  ServiceKey key = 1;
+  LinkType link_type = 2;
+  optional string tls_library = 3;
+  optional string tls_library_version = 4;
+}
+
+message ObservedFinding {
+  string host_id = 1;
+  // Unset for keys at rest, binaries and firmware.
+  ServiceKey service = 2;
+  Primitive primitive = 3;
+  optional string parameter = 4;
+  Usage usage = 5;
+  string location = 6;
+  HowFound how_found = 7;
+}
+
+message ObservedConnection {
+  string from_host_id = 1;
+  // Unset when the client process is not itself a listening service.
+  ServiceKey from_service = 2;
+  string to_addr = 3;
+  optional string group = 4;
+  optional string sigalg = 5;
+  google.protobuf.Timestamp seen_at = 6;
+}
+
+message Ack {
+  uint64 accepted = 1;
+  // Refused as out of scope or malformed. Logged by the control plane.
+  uint64 rejected = 2;
+}
+
+message ScopeRequest {
+  // Version the agent already holds, 0 if none.
+  uint64 current_version = 1;
+}
+
+message SignedScope {
+  // Exact signed bytes: JSON ScopeManifest. Verify both signatures before parsing.
+  bytes manifest = 1;
+  bytes ed25519_signature = 2;
+  bytes ml_dsa_65_signature = 3;
+}
+
+// Idempotent: repeating a command whose target state is already reached succeeds.
+message RemediationCmd {
+  string remediation_id = 1;
+  ServiceKey service = 2;
+  RemediationClass class = 3;
+  State from = 4;
+  // Earlier than `from` for a rollback.
+  State to = 5;
+  // Refuse classical-only handshakes for this service.
+  bool non_downgradable = 6;
+}
+
+message RemediationResult {
+  string remediation_id = 1;
+  bool success = 2;
+  // The state the service is actually in now, whether or not the command succeeded.
+  State state = 3;
+  string detail = 4;
+}
+
+message StreamHandshakesRequest {}
+
+message HandshakeEvent {
+  ServiceKey service = 1;
+  google.protobuf.Timestamp at = 2;
+  bool success = 3;
+  optional string group = 4;
+  optional string sigalg = 5;
+  uint64 latency_us = 6;
+}
+
+enum Primitive {
+  PRIMITIVE_UNSPECIFIED = 0;
+  PRIMITIVE_RSA = 1;
+  PRIMITIVE_DSA = 2;
+  PRIMITIVE_DH = 3;
+  PRIMITIVE_ECDH = 4;
+  PRIMITIVE_ECDSA = 5;
+  PRIMITIVE_EC = 6;
+  PRIMITIVE_X25519 = 7;
+  PRIMITIVE_ED25519 = 8;
+  PRIMITIVE_ML_KEM = 9;
+  PRIMITIVE_ML_DSA = 10;
+  PRIMITIVE_X25519_MLKEM768 = 11;
+}
+
+enum Usage {
+  USAGE_UNSPECIFIED = 0;
+  USAGE_KEY_EXCHANGE = 1;
+  USAGE_SIGNATURE = 2;
+  USAGE_UNKNOWN = 3;
+}
+
+enum HowFound {
+  HOW_FOUND_UNSPECIFIED = 0;
+  HOW_FOUND_EBPF = 1;
+  HOW_FOUND_ACTIVE_PROBE = 2;
+  HOW_FOUND_STATIC_SCAN = 3;
+  HOW_FOUND_BUILD_TIME = 4;
+}
+
+enum LinkType {
+  LINK_TYPE_UNSPECIFIED = 0;
+  LINK_TYPE_DYNAMIC = 1;
+  LINK_TYPE_STATIC = 2;
+  LINK_TYPE_APPLIANCE = 3;
+  LINK_TYPE_UNKNOWN = 4;
+}
+
+enum Proto {
+  PROTO_UNSPECIFIED = 0;
+  PROTO_TCP = 1;
+  PROTO_UDP = 2;
+}
+
+enum RemediationClass {
+  REMEDIATION_CLASS_UNSPECIFIED = 0;
+  REMEDIATION_CLASS_INTERPOSER = 1;
+  REMEDIATION_CLASS_PROXY = 2;
+  REMEDIATION_CLASS_PLAN = 3;
+}
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_DISCOVERED = 1;
+  STATE_STAGED = 2;
+  STATE_HYBRID = 3;
+  STATE_PQC_PREFERRED = 4;
+  STATE_CLASSICAL_DEPRECATED = 5;
+}
