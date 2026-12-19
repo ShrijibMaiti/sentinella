@@ -20,6 +20,7 @@ issue() { # <directory> <dns name>
 issue control-plane localhost
 issue agent agent.dev.test
 
+# The services are the ones in docker/testbed.
 cat > .dev/manifest.json <<JSON
 {
   "version": 1,
@@ -31,7 +32,13 @@ cat > .dev/manifest.json <<JSON
       "fqdn": "agent.dev.test",
       "subnet": null,
       "addresses": ["127.0.0.1"],
-      "services": [{ "port": 8443, "proto": "tcp" }],
+      "services": [
+        { "port": 8443, "proto": "tcp" },
+        { "port": 8444, "proto": "tcp" },
+        { "port": 8445, "proto": "tcp" },
+        { "port": 8446, "proto": "tcp" },
+        { "port": 8447, "proto": "tcp" }
+      ],
       "scan_paths": ["/usr/sbin"]
     }
   ]
