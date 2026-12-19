@@ -89,7 +89,8 @@ message RemediationCmd {
   State from = 4;
   // Earlier than `from` for a rollback.
   State to = 5;
-  // Refuse classical-only handshakes for this service.
+  // Refuse classical-only handshakes for this service. Once set, a command that stays or goes
+  // forward without it is refused: only going back can clear it.
   bool non_downgradable = 6;
 }
 
@@ -112,9 +113,20 @@ message HandshakeEvent {
   // From the client's connection to the end of its handshake, including the one the proxy
   // makes with the service behind it.
   uint64 latency_us = 6;
-  // With success = false: refused by policy, because the client offered nothing post-quantum.
-  // Anyone can cause these, so they must never trigger a rollback.
-  bool refused = 7;
+  // Set exactly when success is false.
+  optional HandshakeFailure failure = 7;
+}
+
+// Anyone can cause the first two at will, so only SERVICE may trigger an automatic rollback, and
+// never of a non-downgradable service.
+enum HandshakeFailure {
+  HANDSHAKE_FAILURE_UNSPECIFIED = 0;
+  // By policy: the client offered nothing post-quantum.
+  HANDSHAKE_FAILURE_REFUSED = 1;
+  // The client gave up, broke off, or asked for something the service does not have.
+  HANDSHAKE_FAILURE_CLIENT = 2;
+  // The proxy cannot reach the service, or does not recognize its key.
+  HANDSHAKE_FAILURE_SERVICE = 3;
 }
 
 enum Primitive {

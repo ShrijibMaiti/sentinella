@@ -7,7 +7,7 @@ pub mod v1 {
 /// Where every agent serves the `Agent` service, on the addresses its scope entry lists.
 pub const AGENT_PORT: u16 = 7444;
 
-use sentinella_types::{finding, remediation, scope, service};
+use sentinella_types::{event, finding, remediation, scope, service};
 
 /// The sender left an enum field unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,11 @@ macro_rules! convert_enum {
     };
 }
 
+convert_enum!(event::HandshakeFailure {
+    Refused,
+    Client,
+    Service
+});
 convert_enum!(finding::Primitive {
     Rsa,
     Dsa,

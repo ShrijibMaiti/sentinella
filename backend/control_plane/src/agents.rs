@@ -129,6 +129,13 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// An agent may only report on the authorized services of its own host.
 fn check(host: &ScopeEntry, event: v1::HandshakeEvent) -> Result<HandshakeEvent, Error> {
+    let failure = match event.failure {
+        Some(_) => Some(event.failure().try_into()?),
+        None => None,
+    };
+    if event.success == failure.is_some() {
+        return Err("it says both that it failed and that it did not".into());
+    }
     let service = event.service.ok_or("no service")?;
     let (port, proto) = (service.port, Proto::try_from(service.proto())?);
     let mut services = host.services.iter();
@@ -147,6 +154,6 @@ fn check(host: &ScopeEntry, event: v1::HandshakeEvent) -> Result<HandshakeEvent,
         group: event.group,
         sigalg: event.sigalg,
         latency_us: event.latency_us,
-        refused: event.refused,
+        failure,
     })
 }

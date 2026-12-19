@@ -1,6 +1,6 @@
 //! Freezes every wire value. A failure here means a breaking contract change.
 
-use sentinella_types::{finding::*, remediation::*, service::*};
+use sentinella_types::{event::*, finding::*, remediation::*, service::*};
 
 macro_rules! assert_wire {
     ($ty:ty, $expected:expr) => {
@@ -52,4 +52,5 @@ fn wire_values_are_frozen() {
     assert_wire!(RiskLevel, ["low", "medium", "high", "critical"]);
     assert_wire!(LinkType, ["dynamic", "static", "appliance", "unknown"]);
     assert_wire!(Proto, ["tcp", "udp"]);
+    assert_wire!(HandshakeFailure, ["refused", "client", "service"]);
 }

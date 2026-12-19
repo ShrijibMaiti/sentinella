@@ -87,11 +87,13 @@ fn event(brokered: Brokered, host_id: uuid::Uuid) -> HandshakeEvent {
             proto: v1::Proto::Tcp.into(),
         }),
         at: Some(std::time::SystemTime::now().into()),
-        success: brokered.success,
+        success: brokered.failure.is_none(),
         group: brokered.group.map(|group| format!("{group:?}")),
         sigalg: brokered.sigalg.map(sigalg_name),
         latency_us: u64::try_from(brokered.latency.as_micros()).unwrap_or(u64::MAX),
-        refused: brokered.refused,
+        failure: brokered
+            .failure
+            .map(|f| v1::HandshakeFailure::from(f).into()),
     }
 }
 
