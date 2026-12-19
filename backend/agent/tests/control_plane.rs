@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{TimeDelta, Utc};
 use rcgen::{
@@ -19,7 +19,9 @@ use sentinella_control_plane::{authorizer::Authorizer, grpc};
 use sentinella_crypto::scope::{Denied, ScopeError, VerifiedScope};
 use sentinella_crypto::signing::SigningKey;
 use sentinella_proto::v1::observation::Kind;
-use sentinella_proto::v1::{self, Observation, ObservedFinding, ObservedService, ServiceKey};
+use sentinella_proto::v1::{
+    self, Observation, ObservedConnection, ObservedFinding, ObservedService, ServiceKey,
+};
 use sentinella_types::finding::{HowFound, Primitive};
 use sentinella_types::id::service_id;
 use sentinella_types::scope::{ScopeEntry, ScopeManifest, ScopeService, SignedScope};
@@ -284,6 +286,7 @@ async fn control_plane_rejects_reports_outside_the_scope() {
     let other = ScopeEntry {
         host_id: Uuid::from_u128(2),
         fqdn: "other.test".to_owned(),
+        addresses: vec![[10, 0, 0, 2].into()],
         ..entry(443)
     };
     let agent = ScopeEntry {
@@ -319,6 +322,17 @@ async fn control_plane_rejects_reports_outside_the_scope() {
             tls_library_version: None,
         })),
     };
+    let connection = |host: u128, from: Option<ServiceKey>, to: &str| ObservedConnection {
+        from_host_id: Uuid::from_u128(host).to_string(),
+        from_service: from,
+        to_addr: to.to_owned(),
+        group: Some("X25519".to_owned()),
+        sigalg: None,
+        seen_at: Some((SystemTime::now() + Duration::from_secs(3600)).into()),
+    };
+    let connected = |connection| Observation {
+        kind: Some(Kind::Connection(connection)),
+    };
     use v1::HowFound::{ActiveProbe, Ebpf, StaticScan, Unspecified};
 
     let good = [
@@ -327,6 +341,9 @@ async fn control_plane_rejects_reports_outside_the_scope() {
         finding(1, None, StaticScan, "/srv/app/bin"),
         service(1, v1::LinkType::Dynamic),
         service(2, v1::LinkType::Unknown),
+        connected(connection(1, Some(key(1, 443)), "10.0.0.2:443")),
+        connected(connection(1, None, "127.0.0.1:443")),
+        connected(connection(1, None, "[2001:db8::1]:443")),
     ];
     let mut mismatched = finding(1, Some(443), ActiveProbe, "x");
     if let Some(Kind::Finding(f)) = &mut mismatched.kind {
@@ -345,18 +362,43 @@ async fn control_plane_rejects_reports_outside_the_scope() {
         finding(1, Some(443), ActiveProbe, &"x".repeat(5000)),
         mismatched,
         service(2, v1::LinkType::Dynamic),
+        connected(connection(2, None, "10.0.0.2:443")),
+        connected(connection(1, Some(key(2, 443)), "10.0.0.2:443")),
+        connected(connection(1, Some(key(1, 444)), "10.0.0.2:443")),
+        connected(connection(1, None, "other.test:443")),
+        connected(ObservedConnection {
+            seen_at: None,
+            ..connection(1, None, "10.0.0.2:443")
+        }),
         Observation { kind: None },
     ];
     let all: Vec<_> = good.iter().chain(&bad).cloned().collect();
     let ack = push_findings(&mut connect_as("agent.test"), &all)
         .await
         .unwrap();
-    assert_eq!((ack.accepted, ack.rejected), (5, 13));
-    assert_eq!(store.0.lock().unwrap().len(), 5);
+    assert_eq!((ack.accepted, ack.rejected), (8, 18));
+    let edges: Vec<_> = store.0.lock().unwrap()[5..]
+        .iter()
+        .map(|discovery| match discovery {
+            Discovery::Connection(edge) => {
+                assert!(
+                    edge.last_seen <= Utc::now(),
+                    "an agent's clock may run ahead"
+                );
+                (edge.from_service_id, edge.to_service_id)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let service = |host| Some(service_id(Uuid::from_u128(host), 443, Proto::Tcp));
+    assert_eq!(
+        edges,
+        [(service(1), service(2)), (None, service(1)), (None, None)]
+    );
 
     let error = push_findings(&mut connect_as("stranger.test"), &good)
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::PermissionDenied);
-    assert_eq!(store.0.lock().unwrap().len(), 5);
+    assert_eq!(store.0.lock().unwrap().len(), 8);
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates throwaway certificates and a signed scope in backend/.dev for running locally.
-# Needs OpenSSL 3.5 or newer for ML-DSA.
+# Needs OpenSSL 3.5 or newer for ML-DSA. Building the agent needs clang and libbpf-dev.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
@@ -54,4 +54,6 @@ cat <<'MSG'
 Ready. Run these from backend/, in two terminals:
   cargo run -p sentinella-control-plane --bin sentinella-control-plane -- .dev/control-plane 127.0.0.1:7443
   cargo run -p sentinella-agent -- .dev/agent https://localhost:7443
+The agent sees live traffic only as root:
+  cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7443
 MSG
