@@ -39,7 +39,7 @@ cat > .dev/manifest.json <<JSON
         { "port": 8446, "proto": "tcp" },
         { "port": 8447, "proto": "tcp" }
       ],
-      "scan_paths": ["/usr/sbin"]
+      "scan_paths": ["/usr/sbin", "/usr/lib/x86_64-linux-gnu"]
     }
   ]
 }
