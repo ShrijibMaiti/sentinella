@@ -20,7 +20,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Linux's limit for a path.
 const MAX_LOCATION: usize = 4096;
-const MAX_NAME: usize = 128;
+pub(crate) const MAX_NAME: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discovery {
@@ -191,7 +191,7 @@ fn service_at(scope: &ScopeManifest, agent: &ScopeEntry, to: SocketAddr) -> Opti
     Some(service_id(host.host_id, service.port, service.proto))
 }
 
-fn check_length(value: &Option<String>, limit: usize) -> Result<(), Error> {
+pub(crate) fn check_length(value: &Option<String>, limit: usize) -> Result<(), Error> {
     match value {
         Some(value) if value.is_empty() || value.len() > limit => {
             Err("a text field is empty or too long".into())

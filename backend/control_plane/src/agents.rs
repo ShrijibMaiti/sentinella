@@ -1,0 +1,159 @@
+//! Commands to agents, and the handshakes they report back. Both go through the authorizer.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use sentinella_crypto::install_pqc_only;
+use sentinella_proto::v1::agent_client::AgentClient;
+use sentinella_proto::v1::{self, RemediationCmd, RemediationResult, StreamHandshakesRequest};
+use sentinella_proto::AGENT_PORT;
+use sentinella_types::event::HandshakeEvent;
+use sentinella_types::id::service_id;
+use sentinella_types::scope::ScopeEntry;
+use sentinella_types::service::Proto;
+use tokio_stream::{Stream, StreamExt};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::Status;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::authorizer::Authorizer;
+use crate::findings::{check_length, MAX_NAME};
+
+/// Staging makes several connections to a service that may be slow.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub struct Agents {
+    authorizer: Arc<Authorizer>,
+    tls: ClientTlsConfig,
+    port: u16,
+}
+
+impl Agents {
+    pub fn new(authorizer: Arc<Authorizer>, ca: Certificate, identity: Identity) -> Self {
+        install_pqc_only();
+        Self {
+            authorizer,
+            tls: ClientTlsConfig::new().ca_certificate(ca).identity(identity),
+            port: AGENT_PORT,
+        }
+    }
+
+    /// For agents that do not listen on [`AGENT_PORT`].
+    pub fn with_port(self, port: u16) -> Self {
+        Self { port, ..self }
+    }
+
+    /// Has the agent on the service's host move it to another lifecycle state. `actor` is the
+    /// operator who asked for it. Repeating a command is safe. The result says which state the
+    /// service is in now, also if the command failed.
+    pub async fn execute(
+        &self,
+        actor: &str,
+        command: RemediationCmd,
+    ) -> Result<RemediationResult, Status> {
+        let service = command.service.clone().unwrap_or_default();
+        let invalid = |e: String| Status::invalid_argument(e);
+        let host_id = service.host_id.parse();
+        let host_id: Uuid = host_id.map_err(|e| invalid(format!("host_id: {e}")))?;
+        let port = service.port.try_into();
+        let port: u16 = port.map_err(|e| invalid(format!("port: {e}")))?;
+        let proto = Proto::try_from(service.proto()).map_err(|e| invalid(e.to_string()))?;
+        let host = self
+            .authorizer
+            .authorize(actor, "execute remediation", host_id, port, proto)
+            .map_err(|denied| Status::permission_denied(denied.to_string()))?;
+
+        let (id, to) = (command.remediation_id.clone(), command.to());
+        info!(actor, host = %host.fqdn, port, id, ?to, "remediation requested");
+        let mut client = self.connect(host).await?;
+        let result = tokio::time::timeout(COMMAND_TIMEOUT, client.execute_remediation(command));
+        let result = result.await.map_err(|_| {
+            Status::deadline_exceeded("the agent did not answer in time, so repeat the command")
+        })?;
+        let result = result?.into_inner();
+        let (success, state) = (result.success, result.state());
+        info!(actor, host = %host.fqdn, port, id, success, ?state, result.detail, "remediated");
+        Ok(result)
+    }
+
+    /// Handshakes that the host's proxies broker from now on. Ends when the agent goes away.
+    pub async fn handshakes(
+        &self,
+        host_id: Uuid,
+    ) -> Result<impl Stream<Item = Result<HandshakeEvent, Status>>, Status> {
+        let host = self.authorizer.scope().authorize_host(host_id, Utc::now());
+        let host = host.map_err(|denied| Status::permission_denied(denied.to_string()))?;
+        let mut client = self.connect(host).await?;
+        let events = client.stream_handshakes(StreamHandshakesRequest {}).await?;
+        let host = host.clone();
+        Ok(events.into_inner().filter_map(move |event| match event {
+            Ok(event) => match check(&host, event) {
+                Ok(event) => Some(Ok(event)),
+                Err(reason) => {
+                    warn!(agent = %host.fqdn, %reason, "handshake rejected");
+                    None
+                }
+            },
+            Err(status) => Some(Err(status)),
+        }))
+    }
+
+    /// At one of the addresses in the signed scope, whatever DNS says.
+    async fn connect(&self, host: &ScopeEntry) -> Result<AgentClient<Channel>, Status> {
+        let mut last_error = "its scope entry has no address".to_owned();
+        for ip in &host.addresses {
+            let address = std::net::SocketAddr::new(*ip, self.port);
+            let channel = async {
+                Endpoint::from_shared(format!("https://{address}"))?
+                    .tls_config(self.tls.clone().domain_name(&host.fqdn))?
+                    .connect_timeout(Duration::from_secs(5))
+                    // Notices an agent that vanished while a stream is idle.
+                    .http2_keep_alive_interval(Duration::from_secs(30))
+                    .connect()
+                    .await
+            };
+            match channel.await {
+                Ok(channel) => return Ok(AgentClient::new(channel)),
+                Err(error) => last_error = format!("{address}: {error:?}"),
+            }
+        }
+        warn!(agent = %host.fqdn, last_error, "cannot reach the agent");
+        let reason = format!("cannot reach the agent on {}: {last_error}", host.fqdn);
+        Err(Status::unavailable(reason))
+    }
+}
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// An agent may only report on the authorized services of its own host.
+fn check(host: &ScopeEntry, event: v1::HandshakeEvent) -> Result<HandshakeEvent, Error> {
+    let failure = match event.failure {
+        Some(_) => Some(event.failure().try_into()?),
+        None => None,
+    };
+    if event.success == failure.is_some() {
+        return Err("it says both that it failed and that it did not".into());
+    }
+    let service = event.service.ok_or("no service")?;
+    let (port, proto) = (service.port, Proto::try_from(service.proto())?);
+    let mut services = host.services.iter();
+    let service = services
+        .find(|s| u32::from(s.port) == port && s.proto == proto)
+        .filter(|_| service.host_id.parse() == Ok(host.host_id))
+        .ok_or("not an authorized service of this host")?;
+    check_length(&event.group, MAX_NAME)?;
+    check_length(&event.sigalg, MAX_NAME)?;
+    let at = event.at.ok_or("no time")?;
+    let at = DateTime::from_timestamp(at.seconds, at.nanos.try_into()?);
+    Ok(HandshakeEvent {
+        service_id: service_id(host.host_id, service.port, service.proto),
+        at: at.ok_or("no such time")?.min(Utc::now()),
+        success: event.success,
+        group: event.group,
+        sigalg: event.sigalg,
+        latency_us: event.latency_us,
+        failure,
+    })
+}
