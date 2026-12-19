@@ -2,6 +2,7 @@
 
 pub mod loader;
 
+use rustls::SignatureScheme;
 use sentinella_types::finding::{Primitive, Usage};
 
 use self::loader::Handshake;
@@ -150,6 +151,27 @@ impl Handshake {
 fn digest(name: &str) -> Option<String> {
     let name = name.to_ascii_lowercase().replace("sha2-", "sha");
     (!name.is_empty() && name != "undef").then_some(name)
+}
+
+/// The TLS name, such as `rsa_pss_rsae_sha256`. rustls has names of its own.
+pub fn sigalg_name(scheme: SignatureScheme) -> String {
+    let name = match scheme {
+        SignatureScheme::RSA_PKCS1_SHA256 => "rsa_pkcs1_sha256",
+        SignatureScheme::RSA_PKCS1_SHA384 => "rsa_pkcs1_sha384",
+        SignatureScheme::RSA_PKCS1_SHA512 => "rsa_pkcs1_sha512",
+        SignatureScheme::RSA_PSS_SHA256 => "rsa_pss_rsae_sha256",
+        SignatureScheme::RSA_PSS_SHA384 => "rsa_pss_rsae_sha384",
+        SignatureScheme::RSA_PSS_SHA512 => "rsa_pss_rsae_sha512",
+        SignatureScheme::ECDSA_NISTP256_SHA256 => "ecdsa_secp256r1_sha256",
+        SignatureScheme::ECDSA_NISTP384_SHA384 => "ecdsa_secp384r1_sha384",
+        SignatureScheme::ECDSA_NISTP521_SHA512 => "ecdsa_secp521r1_sha512",
+        SignatureScheme::ED25519 => "ed25519",
+        SignatureScheme::ML_DSA_44 => "mldsa44",
+        SignatureScheme::ML_DSA_65 => "mldsa65",
+        SignatureScheme::ML_DSA_87 => "mldsa87",
+        other => return format!("{other:?}"),
+    };
+    name.to_owned()
 }
 
 /// From OpenSSL's names, which are not the TLS ones.
