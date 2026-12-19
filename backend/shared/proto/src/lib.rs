@@ -4,7 +4,7 @@ pub mod v1 {
     tonic::include_proto!("sentinella.v1");
 }
 
-use sentinella_types::{finding, remediation, service};
+use sentinella_types::{finding, remediation, scope, service};
 
 /// The sender left an enum field unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,3 +83,25 @@ convert_enum!(remediation::State {
     PqcPreferred,
     ClassicalDeprecated
 });
+
+impl From<scope::SignedScope> for v1::SignedScope {
+    fn from(s: scope::SignedScope) -> Self {
+        Self {
+            manifest: s.manifest,
+            ed25519_signature: s.signature.ed25519,
+            ml_dsa_65_signature: s.signature.ml_dsa_65,
+        }
+    }
+}
+
+impl From<v1::SignedScope> for scope::SignedScope {
+    fn from(s: v1::SignedScope) -> Self {
+        Self {
+            manifest: s.manifest,
+            signature: scope::DualSignature {
+                ed25519: s.ed25519_signature,
+                ml_dsa_65: s.ml_dsa_65_signature,
+            },
+        }
+    }
+}

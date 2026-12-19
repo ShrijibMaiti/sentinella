@@ -1,0 +1,24 @@
+[package]
+name = "sentinella-agent"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+prost = "0.14.6"
+rustls = "0.23.49"
+sentinella-crypto = { version = "0.1.0", path = "../crypto" }
+sentinella-proto = { version = "0.1.0", path = "../shared/proto" }
+sentinella-types = { version = "0.1.0", path = "../shared/types" }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time"] }
+tonic = { version = "0.14.11", features = ["tls-aws-lc"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+sentinella-control-plane = { path = "../control_plane" }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+uuid = "1.29.3"
