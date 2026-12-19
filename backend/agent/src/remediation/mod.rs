@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::Utc;
 use rustls::pki_types::CertificateDer;
@@ -18,6 +19,7 @@ use sentinella_types::scope::ScopeEntry;
 use sentinella_types::service::Proto;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex};
+use tokio::time::timeout;
 use tonic::Status;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -27,6 +29,7 @@ use crate::scope::replace_file;
 
 /// No listener can have this port, so strict rules pointing to it refuse everyone.
 const NO_PROXY: u16 = 1;
+const RULES_REFRESH: Duration = Duration::from_secs(60);
 
 /// One migrated service, as kept on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +104,8 @@ impl Remediator {
     }
 
     /// Puts back what was in place before a restart, then withdraws from services that a newer
-    /// scope no longer lists. Commands wait until the first part is done.
+    /// scope no longer lists, and keeps the rules in place. Commands wait until the first part is
+    /// done.
     ///
     /// An expired scope allows nothing new, but undoes nothing either: otherwise keeping the
     /// agent from its control plane for long enough would be a way to downgrade a service.
@@ -131,10 +135,21 @@ impl Remediator {
         loop {
             self.withdraw(&mut migrations).await;
             drop(migrations);
-            if scopes.changed().await.is_err() {
+            if let Ok(Err(_)) = timeout(RULES_REFRESH, scopes.changed()).await {
                 return Ok(());
             }
             migrations = self.migrations.lock().await;
+            // Other software may have flushed them, which would strip services of their protection.
+            for (port, Migration { record, proxy }) in migrations.iter() {
+                let restored = match proxy {
+                    Some(proxy) if record.diverts() => route(record, proxy),
+                    Some(_) => Ok(()),
+                    None => redirect::install(*port, NO_PROXY, true),
+                };
+                if let Err(error) = restored {
+                    error!(port, %error, "cannot renew the rules");
+                }
+            }
         }
     }
 
@@ -274,6 +289,10 @@ impl Remediator {
         }
         if current != goal.from && current != goal.to {
             return Err(format!("the service is {current}, not {}", goal.from).into());
+        }
+        let strict = existing.is_some_and(|m| m.record.non_downgradable);
+        if strict && !goal.non_downgradable && goal.to >= current {
+            return Err("the service is non-downgradable, which this command would undo".into());
         }
         if goal.to == State::Discovered {
             return self.discard(migrations, port).await;

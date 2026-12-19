@@ -1,9 +1,9 @@
 //! The inner side: a TLS client that speaks to the legacy service in its own classical TLS.
 
 use std::collections::BTreeSet;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
 };
 use sentinella_crypto::hybrid_provider;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
@@ -149,7 +149,7 @@ pub async fn learn(to: SocketAddr, names: &BTreeSet<String>) -> Result<Keys, Err
     let mut last_error = None;
     let names = names.iter().filter_map(|name| name.clone().try_into().ok());
     for name in std::iter::once(ServerName::from(to.ip())).chain(names) {
-        let stream = connect(to).await?;
+        let stream = connect(to, None).await?;
         let failed = handshake(config.clone(), name, stream).await.err();
         last_error = failed.or(last_error);
         if asked.0.load(Ordering::Relaxed) {
@@ -167,14 +167,53 @@ pub async fn learn(to: SocketAddr, names: &BTreeSet<String>) -> Result<Keys, Err
     }
 }
 
-/// Reaches the service itself, not the proxy in front of it. Needs CAP_NET_ADMIN.
-pub async fn connect(to: SocketAddr) -> io::Result<TcpStream> {
+/// Reaches the service itself, not the proxy in front of it. Needs CAP_NET_ADMIN. The service sees
+/// the address of `client` if there is one, which also needs CAP_NET_BIND_SERVICE.
+pub async fn connect(to: SocketAddr, client: Option<SocketAddr>) -> io::Result<TcpStream> {
+    let Some(mut from) = client else {
+        return timeout(TIMEOUT, socket(to)?.connect(to)).await?;
+    };
+    for port in source_ports() {
+        from.set_port(port);
+        let socket = socket(to)?;
+        let options = SockRef::from(&socket);
+        match to {
+            SocketAddr::V4(_) => options.set_ip_transparent_v4(true)?,
+            SocketAddr::V6(_) => options.set_ip_transparent_v6(true)?,
+        }
+        // Without it, no program could start to listen on this port in the meantime.
+        options.set_reuse_address(true)?;
+        let connected = match socket.bind(from) {
+            Ok(()) => timeout(TIMEOUT, socket.connect(to)).await?,
+            Err(error) => Err(error),
+        };
+        match connected {
+            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable) => {}
+            result => return result,
+        }
+    }
+    Err(ErrorKind::AddrNotAvailable.into())
+}
+
+fn socket(to: SocketAddr) -> io::Result<TcpSocket> {
     let socket = Socket::new(Domain::for_address(to), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_nonblocking(true)?;
     socket.set_mark(BYPASS_MARK)?;
     socket.set_tcp_nodelay(true)?;
-    let socket = TcpSocket::from_std_stream(socket.into());
-    timeout(TIMEOUT, socket.connect(to)).await?
+    Ok(TcpSocket::from_std_stream(socket.into()))
+}
+
+/// A port the client itself uses for a connection to the same service would mix up the two. Clients
+/// and address translators do not use those below 1024, and ordinary clients none below 32768.
+// shortcut: past 1023 connections at once from one address, a client behind an address translator
+// may hit a port in use and have to try again. Keep track of the clients' ports if that shows.
+fn source_ports() -> impl Iterator<Item = u16> {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Starting elsewhere each time passes over ports that were only just given up.
+    let start = NEXT.fetch_add(1, Ordering::Relaxed);
+    let rotate =
+        move |first: u16, count: u16| (0..count).map(move |i| first + (start % count + i) % count);
+    rotate(1, 1023).chain(rotate(1024, 31744))
 }
 
 pub async fn handshake(

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 use rustls::server::{Acceptor, ClientHello};
 use rustls::{ClientConfig, HandshakeKind, NamedGroup, PeerIncompatible, SignatureScheme};
+use sentinella_types::event::HandshakeFailure;
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -36,9 +37,7 @@ const CERTIFICATE_REFRESH: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Brokered {
     pub port: u16,
-    pub success: bool,
-    /// The client offered nothing post-quantum, which the policy demands.
-    pub refused: bool,
+    pub failure: Option<HandshakeFailure>,
     pub group: Option<NamedGroup>,
     /// `None` for a resumed session, which has no signature.
     pub sigalg: Option<SignatureScheme>,
@@ -82,7 +81,7 @@ impl Drop for Proxy {
 pub async fn find(addresses: impl Iterator<Item = SocketAddr>) -> io::Result<SocketAddr> {
     let mut result = Err(io::ErrorKind::AddrNotAvailable.into());
     for address in addresses {
-        result = terminator::connect(address).await.map(|_| address);
+        result = terminator::connect(address, None).await.map(|_| address);
         if result.is_ok() {
             break;
         }
@@ -201,6 +200,7 @@ fn bind(address: SocketAddr) -> io::Result<TcpListener> {
     // Diverted connections have the service's own address and inherit this. Without it, they would
     // keep the service from listening again after a restart.
     socket.set_reuse_address(true)?;
+    socket.set_mark(redirect::ANSWER_MARK)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     socket.listen(4096)?;
@@ -251,9 +251,11 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
 async fn broker(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let started = Instant::now();
     let port = shared.service.port();
-    let service = match client.local_addr() {
-        Ok(wanted) if wanted.port() == port => wanted,
-        _ => shared.service,
+    // The service sees the client's own address, so that it neither takes a stranger for a local
+    // program nor logs the wrong one. Only this host's programs can come undiverted.
+    let (to, from) = match client.local_addr() {
+        Ok(wanted) if wanted.port() == port => (wanted, Some(peer)),
+        _ => (shared.service, None),
     };
     if let Err(error) = client.set_nodelay(true).and_then(|()| keep_alive(&client)) {
         debug!(port, %peer, %error, "client is gone already");
@@ -273,36 +275,44 @@ async fn broker(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let refused = settings.policy == Policy::Require && !offers_hybrid(&hello);
     let mut brokered = Brokered {
         port,
-        success: false,
-        refused,
+        failure: None,
         group: None,
         sigalg: None,
         latency: Duration::ZERO,
     };
     let result = match refused {
-        true => Err(refuse(start, &settings, &shared.outer).await),
-        false => join(start, service, &settings, &shared.outer).await,
+        true => {
+            let error = refuse(start, &settings, &shared.outer).await;
+            Err((HandshakeFailure::Refused, error))
+        }
+        false => join(start, to, from, &settings, &shared.outer).await,
     };
     brokered.latency = started.elapsed();
     let (mut client, mut service, sigalg) = match result {
         Ok(joined) => joined,
-        Err(error) => {
-            // It may also list the group but not TLS 1.3, which the group needs.
-            brokered.refused |= settings.policy == Policy::Require && nothing_in_common(&error);
-            match probe {
-                true => debug!(port, %peer, %error, "refused a probe"),
-                false => {
-                    let refused = brokered.refused;
-                    warn!(port, %peer, refused, %error, "handshake failed");
-                    // No one may be listening.
-                    let _ = shared.brokered.send(brokered);
+        Err((_, error)) if probe => {
+            debug!(port, %peer, %error, "refused a probe");
+            return;
+        }
+        Err((failure, error)) => {
+            let strict = settings.policy == Policy::Require;
+            let failure = match failure {
+                // It listed the group but not TLS 1.3, which the group needs.
+                HandshakeFailure::Client if strict && nothing_in_common(&error) => {
+                    HandshakeFailure::Refused
                 }
-            }
+                // The service may just not have the name or protocol this client asked for.
+                HandshakeFailure::Service if works(to, &settings).await => HandshakeFailure::Client,
+                failure => failure,
+            };
+            warn!(port, %peer, %failure, %error, "handshake failed");
+            brokered.failure = Some(failure);
+            // No one may be listening.
+            let _ = shared.brokered.send(brokered);
             return;
         }
     };
     let tls = client.get_ref().1;
-    brokered.success = true;
     brokered.group = tls.negotiated_key_exchange_group().map(|g| g.name());
     brokered.sigalg = sigalg.filter(|_| tls.handshake_kind() != Some(HandshakeKind::Resumed));
     debug!(?brokered, %peer, "connected");
@@ -343,22 +353,46 @@ type Joined = (
 async fn join(
     start: StartHandshake<TcpStream>,
     to: SocketAddr,
+    from: Option<SocketAddr>,
     settings: &Settings,
     outer: &Outer,
-) -> Result<Joined, Error> {
+) -> Result<Joined, (HandshakeFailure, Error)> {
     let hello = start.client_hello();
-    let service = reach(&hello, to, &settings.inner).await;
-    let service = service.map_err(|e| format!("the service at {to}: {e}"))?;
+    let service = reach(&hello, to, from, &settings.inner)
+        .await
+        .map_err(|e| {
+            let error = format!("the service at {to}: {e}");
+            (HandshakeFailure::Service, error.into())
+        })?;
     let protocol = service.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     let (config, sigalg) = outer.answer(settings.policy, &settings.certificates, &hello, protocol);
-    let client = timeout(HANDSHAKE_TIMEOUT, start.into_stream(Arc::new(config))).await??;
+    let client = timeout(HANDSHAKE_TIMEOUT, start.into_stream(Arc::new(config))).await;
+    let client = client.unwrap_or_else(|elapsed| Err(elapsed.into()));
+    let client = client.map_err(|e| (HandshakeFailure::Client, e.into()))?;
     Ok((client, service, sigalg))
+}
+
+/// Whether the service answers the proxy itself, without anything a client chose.
+async fn works(service: SocketAddr, settings: &Settings) -> bool {
+    let names = settings.certificates.names().into_iter();
+    let names = names.filter_map(|name| ServerName::try_from(name).ok());
+    for name in std::iter::once(ServerName::from(service.ip())).chain(names) {
+        let Ok(stream) = terminator::connect(service, None).await else {
+            return false;
+        };
+        let inner = settings.inner.clone();
+        if terminator::handshake(inner, name, stream).await.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Connects to the service with the name and protocols the client asked for.
 async fn reach(
     hello: &ClientHello<'_>,
     to: SocketAddr,
+    from: Option<SocketAddr>,
     config: &ClientConfig,
 ) -> io::Result<client::TlsStream<TcpStream>> {
     let name = hello.server_name().map(str::to_owned);
@@ -366,7 +400,7 @@ async fn reach(
     let name = name.unwrap_or_else(|| to.ip().into());
     let mut config = config.clone();
     config.alpn_protocols = hello.alpn().into_iter().flatten().map(Vec::from).collect();
-    let stream = terminator::connect(to).await?;
+    let stream = terminator::connect(to, from).await?;
     keep_alive(&stream)?;
     terminator::handshake(config, name, stream).await
 }
