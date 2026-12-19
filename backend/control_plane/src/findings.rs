@@ -1,13 +1,15 @@
 //! Checks what agents report before anything else in the control plane sees it.
 
+use std::net::SocketAddr;
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use sentinella_proto::v1::observation::Kind;
 use sentinella_proto::v1::{Observation, ServiceKey};
 use sentinella_types::finding::{Finding, HowFound};
 use sentinella_types::id::{finding_id, service_id};
-use sentinella_types::scope::ScopeEntry;
-use sentinella_types::service::{LinkType, Proto, Service};
+use sentinella_types::scope::{ScopeEntry, ScopeManifest};
+use sentinella_types::service::{GraphEdge, LinkType, Proto, Service};
 use tonic::async_trait;
 use tracing::info;
 use uuid::Uuid;
@@ -24,6 +26,9 @@ const MAX_NAME: usize = 128;
 pub enum Discovery {
     Service(Service),
     Finding(Finding),
+    /// Has no ID: the same host, service and address again is an update, which must not replace a
+    /// known `group` or `sigalg` with an unknown one.
+    Connection(GraphEdge),
 }
 
 /// Where accepted discoveries go. Agents rescan, so the same ID arrives again and must update
@@ -137,8 +142,53 @@ pub(crate) fn check(
                 remediation_class: None,
             }))
         }
-        Kind::Connection(_) => Err("connections are not accepted yet".into()),
+        Kind::Connection(observed) => {
+            let from_host_id: Uuid = observed.from_host_id.parse()?;
+            if from_host_id != agent.host_id {
+                return Err("only a host's own agent can see its connections".into());
+            }
+            let from_service_id = match observed.from_service {
+                Some(key) => {
+                    let (service_host, port, proto) = authorize(key)?;
+                    if service_host != from_host_id {
+                        return Err("the service is on another host".into());
+                    }
+                    Some(service_id(service_host, port, proto))
+                }
+                None => None,
+            };
+            let to: SocketAddr = observed.to_addr.parse()?;
+            check_length(&observed.group, MAX_NAME)?;
+            check_length(&observed.sigalg, MAX_NAME)?;
+            let seen_at = observed.seen_at.ok_or("no time")?;
+            let nanoseconds = seen_at.nanos.try_into()?;
+            let seen_at = DateTime::from_timestamp(seen_at.seconds, nanoseconds);
+            Ok(Discovery::Connection(GraphEdge {
+                from_host_id,
+                from_service_id,
+                to_service_id: service_at(authorizer.scope().manifest(), agent, to),
+                to_addr: to.to_string(),
+                group: observed.group,
+                sigalg: observed.sigalg,
+                // An agent's clock may run ahead, which would make the edge look alive for longer.
+                last_seen: seen_at.ok_or("no such time")?.min(Utc::now()),
+            }))
+        }
     }
+}
+
+/// The scoped service at an address `agent` connected to. Loopback always means its own host.
+fn service_at(scope: &ScopeManifest, agent: &ScopeEntry, to: SocketAddr) -> Option<Uuid> {
+    let host = match to.ip().is_loopback() {
+        true => agent,
+        false => scope
+            .hosts
+            .iter()
+            .find(|h| h.addresses.contains(&to.ip()))?,
+    };
+    let mut services = host.services.iter();
+    let service = services.find(|s| s.port == to.port() && s.proto == Proto::Tcp)?;
+    Some(service_id(host.host_id, service.port, service.proto))
 }
 
 fn check_length(value: &Option<String>, limit: usize) -> Result<(), Error> {

@@ -18,3 +18,13 @@ services:
     build: ./softhsm
     init: true
     ports: ["127.0.0.1:8447:8443"]
+  # One request every few seconds through nginx to each of the others, to have traffic to observe.
+  traffic:
+    image: curlimages/curl:8.17.0
+    init: true
+    command: >-
+      --insecure --silent --output /dev/null --max-time 10 --rate 20/m
+      --no-sessionid --header "Connection: close"
+      "https://nginx-rsa2048:8443/[1-1000000000]/to/{java-jks,go-static,mbedtls-iot,softhsm}"
+    depends_on: [nginx-rsa2048]
+    restart: unless-stopped
