@@ -2,6 +2,9 @@
 //! first, so a newer or expired scope stops a scan that is already running.
 
 pub mod active_probe;
+pub mod depmap;
+pub mod ebpf;
+pub mod processes;
 pub mod static_scan;
 
 use std::net::SocketAddr;
@@ -15,15 +18,21 @@ use sentinella_proto::v1::control_plane_client::ControlPlaneClient;
 use sentinella_proto::v1::observation::Kind;
 use sentinella_proto::v1::{self, Observation, ObservedFinding, ObservedService, ServiceKey};
 use sentinella_types::finding::{HowFound, Primitive, Usage};
+use sentinella_types::scope::ScopeEntry;
 use sentinella_types::service::{LinkType, Proto};
 use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
 use tonic::transport::Channel;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use self::depmap::Traffic;
+use self::ebpf::loader::Probe;
+use self::processes::Snapshot;
 use crate::control::push_findings;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const WATCH_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const PROBES_AT_ONCE: usize = 16;
 
@@ -36,8 +45,8 @@ pub struct Crypto {
     pub usage: Usage,
 }
 
-/// Scans and reports now, every hour, and whenever the scope changes. Returns when the sender
-/// of `scopes` is gone.
+/// Watches this host, and scans now, every hour, and whenever the scope changes. Returns when the
+/// sender of `scopes` is gone.
 pub async fn run(
     mut scopes: watch::Receiver<Option<VerifiedScope>>,
     certificate: CertificateDer<'static>,
@@ -53,7 +62,11 @@ pub async fn run(
         let repeat = async {
             match (scope, own_host) {
                 (Some(scope), Some(own_host)) => {
-                    scan_repeatedly(Arc::new(scope), own_host, watcher, client.clone()).await
+                    let scope = Arc::new(scope);
+                    tokio::join!(
+                        scan_repeatedly(scope.clone(), own_host, watcher, client.clone()),
+                        watch_host(scope, own_host, client.clone()),
+                    );
                 }
                 _ => std::future::pending().await,
             }
@@ -94,6 +107,101 @@ async fn scan_repeatedly(
         }
         tokio::time::sleep(SCAN_INTERVAL).await;
     }
+}
+
+/// Reports the crypto in live traffic and the connections between services, once a minute.
+async fn watch_host(
+    scope: Arc<VerifiedScope>,
+    own_host: Uuid,
+    mut client: ControlPlaneClient<Channel>,
+) {
+    let mut probe = match Probe::load() {
+        Ok(probe) => Some(probe),
+        Err(error) => {
+            warn!(%error, "eBPF is unavailable, so live traffic and dependencies are not covered");
+            None
+        }
+    };
+    let mut snapshot = Snapshot::default();
+    let mut traffic = Traffic::default();
+    let mut interval = tokio::time::interval(WATCH_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        let events = async {
+            match &mut probe {
+                Some(probe) => probe.events().await,
+                None => std::future::pending().await,
+            }
+        };
+        let events = tokio::select! {
+            _ = interval.tick() => None,
+            events = events => Some(events),
+        };
+        let Ok(host) = scope.authorize_host(own_host, Utc::now()) else {
+            warn!("no longer in scope, detaching");
+            return;
+        };
+        match events {
+            Some(Ok(events)) => {
+                for event in events {
+                    let connecting = event.handshake.is_none();
+                    if connecting && snapshot.learn(event.pid, event.netns) {
+                        if let Some(probe) = &mut probe {
+                            probe.watch(&snapshot.libraries);
+                        }
+                    }
+                    traffic.record(&event, &snapshot, host);
+                }
+                continue;
+            }
+            Some(Err(error)) => {
+                warn!(%error, "lost the eBPF probe");
+                probe = None;
+                continue;
+            }
+            None => {}
+        }
+
+        let taken = tokio::task::spawn_blocking(move || Snapshot::take(&snapshot)).await;
+        snapshot = match taken.expect("reading /proc does not panic") {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                warn!(%error, "cannot read /proc");
+                Snapshot::default()
+            }
+        };
+        if let Some(probe) = &mut probe {
+            probe.watch(&snapshot.libraries);
+        }
+        let mut observations = traffic.observations(host);
+        observations.extend(served(host, &snapshot));
+        match push_findings(&mut client, &observations).await {
+            Ok(ack) => {
+                debug!(ack.accepted, ack.rejected, "reported live traffic");
+                traffic = Traffic::default();
+            }
+            Err(error) => warn!(?error, "cannot report yet, keeping the results"),
+        }
+    }
+}
+
+/// How each authorized service of this host is linked, which decides how it can be fixed.
+fn served(host: &ScopeEntry, snapshot: &Snapshot) -> Vec<Observation> {
+    let services = host.services.iter().filter(|s| s.proto == Proto::Tcp);
+    let known = services.filter_map(|service| {
+        let server = snapshot.servers.get(&service.port)?;
+        let library = (server.link_type == LinkType::Dynamic).then(|| "openssl".to_owned());
+        // Nothing learned, so nothing to report.
+        (server.link_type != LinkType::Unknown).then(|| Observation {
+            kind: Some(Kind::Service(ObservedService {
+                key: Some(service_key(host.host_id, service.port, service.proto)),
+                link_type: v1::LinkType::from(server.link_type).into(),
+                tls_library: library,
+                tls_library_version: server.openssl_version.clone(),
+            })),
+        })
+    });
+    known.collect()
 }
 
 /// Probes every service in scope and reads this host's scan paths. Blocks until done.
@@ -164,11 +272,7 @@ fn probe_services(scope: &VerifiedScope, current: &(dyn Fn() -> bool + Sync)) ->
         if result.is_err() && found.is_empty() {
             continue;
         }
-        let key = ServiceKey {
-            host_id: host.host_id.to_string(),
-            port: service.port.into(),
-            proto: v1::Proto::from(service.proto).into(),
-        };
+        let key = service_key(host.host_id, service.port, service.proto);
         let location = format!("{}:{}", host.fqdn, service.port);
         let mut observations = observations.lock().expect("no panics while locked");
         observations.push(Observation {
@@ -190,6 +294,14 @@ fn probe_services(scope: &VerifiedScope, current: &(dyn Fn() -> bool + Sync)) ->
         }
     });
     observations.into_inner().expect("no panics while locked")
+}
+
+fn service_key(host_id: Uuid, port: u16, proto: Proto) -> ServiceKey {
+    ServiceKey {
+        host_id: host_id.to_string(),
+        port: port.into(),
+        proto: v1::Proto::from(proto).into(),
+    }
 }
 
 fn finding(
