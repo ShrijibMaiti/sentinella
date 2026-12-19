@@ -1,0 +1,27 @@
+openssl_conf = init
+
+[init]
+providers = providers
+
+[providers]
+default = default_provider
+pkcs11 = pkcs11_provider
+
+[default_provider]
+activate = 1
+
+[pkcs11_provider]
+pkcs11-module-path = /usr/lib/softhsm/libsofthsm2.so
+# SoftHSM crashes on exit without this.
+pkcs11-module-quirks = no-deinit
+pkcs11-module-token-pin = 1234
+activate = 1
+
+[req]
+distinguished_name = dn
+x509_extensions = ca
+
+[dn]
+
+[ca]
+basicConstraints = critical,CA:TRUE
