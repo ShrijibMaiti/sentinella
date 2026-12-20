@@ -36,8 +36,14 @@ pub async fn get_coverage() -> Json<CoverageResponse> {
         covered_assets: 2,
         coverage_pct: 100.0,
         by_method: vec![
-            CoverageByMethod { method: HowFound::Ebpf, covered_assets: 1 },
-            CoverageByMethod { method: HowFound::ActiveProbe, covered_assets: 2 },
+            CoverageByMethod {
+                method: HowFound::Ebpf,
+                covered_assets: 1,
+            },
+            CoverageByMethod {
+                method: HowFound::ActiveProbe,
+                covered_assets: 2,
+            },
         ],
         blind_spots: vec![],
         generated_at: Utc::now(),

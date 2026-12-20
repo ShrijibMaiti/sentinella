@@ -1,10 +1,10 @@
-use axum::{extract::Path, http::StatusCode, Json};
+use axum::{http::StatusCode, Json};
 use serde::Serialize;
 use uuid::Uuid;
 
 use sentinella_types::finding::Finding;
 
-use crate::errors::ApiError;
+use crate::errors::{ApiError, ApiPath};
 use crate::fixtures;
 
 #[derive(Serialize)]
@@ -24,7 +24,7 @@ pub async fn get_findings() -> Json<FindingsPage> {
 
 /// `GET /api/findings/:id` — the `Finding` plus a risk rationale.
 pub async fn get_finding_by_id(
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<fixtures::FindingDetail>, (StatusCode, Json<ApiError>)> {
     fixtures::finding_detail(id)
         .map(Json)

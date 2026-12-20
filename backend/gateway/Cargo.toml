@@ -12,3 +12,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v5", "serde"] }
 hex = "0.4.3"
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+http-body-util = "0.1.5"

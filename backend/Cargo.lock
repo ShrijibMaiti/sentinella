@@ -450,10 +450,12 @@ dependencies = [
  "axum",
  "chrono",
  "hex",
+ "http-body-util",
  "sentinella-types",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "uuid",
 ]
 
