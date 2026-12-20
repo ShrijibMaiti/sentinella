@@ -46,6 +46,16 @@ Each handshake event says whom a failure is down to: `refused` (policy), `client
 can cause the first two, so only `service` may trigger an automatic rollback, and never of a
 non-downgradable service.
 
+## Lost protection
+
+Every minute, and after every command, the agent puts right what it can and tells the control plane
+about each service in `staged` or further, whichever way it is migrated. The report says which state
+the service is held to, and if clients may not get what that promises, why. Examples are a proxy that
+cannot start again after a restart, and a container that was replaced.
+
+An agent that is down, or whose scope has expired, reports nothing. So a service that was not reported
+for three minutes counts as a problem as well.
+
 ## Limits
 
 - Containers that talk to each other directly, rather than through the host, never pass the proxy.

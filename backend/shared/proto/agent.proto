@@ -24,6 +24,7 @@ message Observation {
     ObservedService service = 1;
     ObservedFinding finding = 2;
     ObservedConnection connection = 3;
+    ObservedProtection protection = 4;
   }
 }
 
@@ -61,6 +62,17 @@ message ObservedConnection {
   optional string group = 4;
   optional string sigalg = 5;
   google.protobuf.Timestamp seen_at = 6;
+}
+
+// Sent every minute, and after every command, for each service that is `staged` or further. The host
+// must be the agent's own.
+message ObservedProtection {
+  ServiceKey service = 1;
+  string remediation_id = 2;
+  // The state the agent holds the service to.
+  State state = 3;
+  // Why clients may not get what that state promises. Unset if they do.
+  optional string problem = 4;
 }
 
 message Ack {

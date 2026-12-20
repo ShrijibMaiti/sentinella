@@ -354,7 +354,18 @@ async fn in_a_namespace() {
     drop(agent);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(clients.see(hybrid_provider()).await, seen(X25519, "legacy"));
+    // Nor can it carry on right away, and says so until it can.
+    let away = directory.path().join("away");
+    std::fs::rename(&certificates, &away).unwrap();
     let agent = Agent::start(&ca, directory.path(), receiver.clone()).await;
+    agent
+        .reports(PORT, Some("reach the service as it is"))
+        .await;
+    assert_eq!(clients.see(hybrid_provider()).await, seen(X25519, "legacy"));
+    std::fs::rename(&away, &certificates).unwrap();
+    scopes.send_modify(|_| {}); // has it look again
+    agent.reports(PORT, None).await;
+    assert_eq!(clients.see(hybrid_provider()).await, hybrid);
     o.step(&agent, PqcPreferred, PqcPreferred).await;
     assert_eq!(clients.see(hybrid_provider()).await, hybrid);
 
@@ -414,7 +425,12 @@ async fn in_a_namespace() {
     drop((agent, events));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(clients.see(hybrid_provider()).await, None);
+    std::fs::rename(&certificates, &away).unwrap();
     let agent = Agent::start(&ca, directory.path(), receiver).await;
+    agent.reports(PORT, Some("all clients are refused")).await;
+    assert_eq!(clients.see(hybrid_provider()).await, None);
+    assert_eq!(clients.see(classical()).await, None);
+    std::fs::rename(&away, &certificates).unwrap();
     // Answered once the agent has resumed.
     o.step(&agent, ClassicalDeprecated, ClassicalDeprecated)
         .await;
