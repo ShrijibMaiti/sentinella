@@ -20,6 +20,20 @@ issue() { # <directory> <dns name>
 issue control-plane localhost
 issue agent agent.dev.test
 
+# What the proxy shows to clients of the testbed: a classical certificate for those of today, and
+# an ML-DSA one for those that can verify it.
+port=8443
+for name in nginx-rsa2048 java-jks go-static mbedtls-iot softhsm; do
+  mkdir -p ".dev/agent/proxy/$port"
+  for key in "ec -pkeyopt ec_paramgen_curve:P-256" ml-dsa-65; do
+    # shellcheck disable=SC2086 # the options are separate words
+    openssl req -x509 -newkey $key -noenc -days 30 -subj "/CN=$name.testbed.test" \
+      -addext "subjectAltName=DNS:$name.testbed.test" \
+      -keyout ".dev/agent/proxy/$port/${key%% *}.key" -out ".dev/agent/proxy/$port/${key%% *}.crt"
+  done
+  port=$((port + 1))
+done
+
 # The services are the ones in docker/testbed.
 cat > .dev/manifest.json <<JSON
 {
@@ -54,6 +68,8 @@ cat <<'MSG'
 Ready. Run these from backend/, in two terminals:
   cargo run -p sentinella-control-plane --bin sentinella-control-plane -- .dev/control-plane 127.0.0.1:7443
   cargo run -p sentinella-agent -- .dev/agent https://localhost:7443
-The agent sees live traffic only as root:
+The agent sees live traffic and puts proxies in front of services only as root:
   cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7443
+Then move a service through its lifecycle, one state at a time:
+  cargo run -p sentinella-control-plane --bin sentinella-remediate -- .dev/control-plane agent.dev.test 8443 discovered staged
 MSG

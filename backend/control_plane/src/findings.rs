@@ -20,7 +20,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Linux's limit for a path.
 const MAX_LOCATION: usize = 4096;
-const MAX_NAME: usize = 128;
+pub(crate) const MAX_NAME: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discovery {
@@ -32,7 +32,8 @@ pub enum Discovery {
 }
 
 /// Where accepted discoveries go. Agents rescan, so the same ID arrives again and must update
-/// the stored row. An update must not replace a known `link_type` or library with an unknown one.
+/// the stored row. A service's link type, library and version are one observation: replace all
+/// three, or none if the new link type is unknown, as it is when only seen over the network.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Must return only once the discovery is safely stored: the agent then forgets it.
@@ -191,7 +192,7 @@ fn service_at(scope: &ScopeManifest, agent: &ScopeEntry, to: SocketAddr) -> Opti
     Some(service_id(host.host_id, service.port, service.proto))
 }
 
-fn check_length(value: &Option<String>, limit: usize) -> Result<(), Error> {
+pub(crate) fn check_length(value: &Option<String>, limit: usize) -> Result<(), Error> {
     match value {
         Some(value) if value.is_empty() || value.len() > limit => {
             Err("a text field is empty or too long".into())
