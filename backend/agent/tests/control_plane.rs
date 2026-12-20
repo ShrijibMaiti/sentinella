@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::Utc;
 use common::{entry, scope_key, sign_hosts, verify, Ca, HOST};
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
-use sentinella_agent::control::{connect, heartbeat, push_findings};
+use sentinella_agent::control::{connect, heartbeat, push_findings, report_protection};
 use sentinella_agent::discovery;
+use sentinella_agent::remediation::Remediator;
 use sentinella_agent::scope::{OfferError, ScopeStore};
 use sentinella_control_plane::findings::{Discovery, Store};
 use sentinella_control_plane::{authorizer::Authorizer, grpc};
@@ -19,10 +20,12 @@ use sentinella_crypto::scope::{Denied, ScopeError};
 use sentinella_crypto::signing::SigningKey;
 use sentinella_proto::v1::observation::Kind;
 use sentinella_proto::v1::{
-    self, Observation, ObservedConnection, ObservedFinding, ObservedService, ServiceKey,
+    self, Observation, ObservedConnection, ObservedFinding, ObservedProtection, ObservedService,
+    ServiceKey,
 };
 use sentinella_types::finding::{HowFound, Primitive};
 use sentinella_types::id::service_id;
+use sentinella_types::remediation::State;
 use sentinella_types::scope::{ScopeEntry, SignedScope};
 use sentinella_types::service::Proto;
 use tokio::net::TcpListener;
@@ -211,6 +214,42 @@ async fn agent_discovers_and_reports_once_it_has_a_scope() {
     assert_eq!(findings, expected);
 }
 
+/// After a restart without the certificates that the proxy needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_plane_hears_about_lost_protection() {
+    let (ca, dir) = (Ca::new(), tempfile::tempdir().unwrap());
+    // Not a port in use, because as root this changes firewall rules.
+    let signed = sign(&scope_key(), 1, 1);
+    let (addr, store) = start(&ca, signed.clone()).await;
+    let remediations = format!(
+        r#"[{{"remediation_id": "{HOST}", "state": "hybrid", "non_downgradable": false,
+             "service": "127.0.0.1:1", "keys": []}}]"#
+    );
+    std::fs::write(dir.path().join("remediations.json"), remediations).unwrap();
+
+    let (identity, certificate) = ca.issue_with_der("agent.test");
+    let client = connect(endpoint(addr), ca.certificate(), identity).unwrap();
+    let (scopes, receiver) = watch::channel(Some(verify(signed)));
+    let remediator = Arc::new(Remediator::new(dir.path().into(), certificate, receiver));
+    let reporting = tokio::spawn(report_protection(client, remediator.reports()));
+    let running = tokio::spawn(async move { remediator.run().await });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while store.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let Discovery::Protection(lost) = store.0.lock().unwrap()[0].clone() else {
+        panic!("not about protection");
+    };
+    let expected = (service_id(HOST, 1, Proto::Tcp), HOST, State::Hybrid);
+    assert_eq!((lost.service_id, lost.remediation_id, lost.state), expected);
+    assert!(!lost.problem.unwrap().is_empty());
+    drop(scopes);
+    running.await.unwrap().unwrap();
+    reporting.await.unwrap();
+}
+
 #[tokio::test]
 async fn control_plane_rejects_reports_outside_the_scope() {
     let ca = Ca::new();
@@ -264,6 +303,15 @@ async fn control_plane_rejects_reports_outside_the_scope() {
     let connected = |connection| Observation {
         kind: Some(Kind::Connection(connection)),
     };
+    let protection = |host, port, state: v1::State, id: &str| Observation {
+        kind: Some(Kind::Protection(ObservedProtection {
+            service: Some(key(host, port)),
+            remediation_id: id.to_owned(),
+            state: state.into(),
+            problem: Some("é".repeat(5000)),
+        })),
+    };
+    let id = HOST.to_string();
     use v1::HowFound::{ActiveProbe, Ebpf, StaticScan, Unspecified};
 
     let good = [
@@ -275,6 +323,7 @@ async fn control_plane_rejects_reports_outside_the_scope() {
         connected(connection(1, Some(key(1, 443)), "10.0.0.2:443")),
         connected(connection(1, None, "127.0.0.1:443")),
         connected(connection(1, None, "[2001:db8::1]:443")),
+        protection(1, 443, v1::State::Hybrid, &id),
     ];
     let mut mismatched = finding(1, Some(443), ActiveProbe, "x");
     if let Some(Kind::Finding(f)) = &mut mismatched.kind {
@@ -301,14 +350,22 @@ async fn control_plane_rejects_reports_outside_the_scope() {
             seen_at: None,
             ..connection(1, None, "10.0.0.2:443")
         }),
+        protection(2, 443, v1::State::Hybrid, &id),
+        protection(1, 444, v1::State::Hybrid, &id),
+        protection(1, 443, v1::State::Unspecified, &id),
+        protection(1, 443, v1::State::Hybrid, "x"),
         Observation { kind: None },
     ];
     let all: Vec<_> = good.iter().chain(&bad).cloned().collect();
     let ack = push_findings(&mut connect_as("agent.test"), &all)
         .await
         .unwrap();
-    assert_eq!((ack.accepted, ack.rejected), (8, 18));
-    let edges: Vec<_> = store.0.lock().unwrap()[5..]
+    assert_eq!((ack.accepted, ack.rejected), (9, 22));
+    assert!(matches!(
+        &store.0.lock().unwrap()[8],
+        Discovery::Protection(p) if p.problem == Some("é".repeat(1000))
+    ));
+    let edges: Vec<_> = store.0.lock().unwrap()[5..8]
         .iter()
         .map(|discovery| match discovery {
             Discovery::Connection(edge) => {
@@ -331,5 +388,5 @@ async fn control_plane_rejects_reports_outside_the_scope() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::PermissionDenied);
-    assert_eq!(store.0.lock().unwrap().len(), 8);
+    assert_eq!(store.0.lock().unwrap().len(), 9);
 }

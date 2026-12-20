@@ -146,7 +146,15 @@ impl Target {
         if policy.is_none() {
             return Ok(());
         }
-        self.put(policy)?;
+        let repaired = self.put(policy);
+        if self.runner.processes()?.is_empty() {
+            return Err(io::Error::other(format!(
+                "{} is not running, and whatever took its place is not protected: to migrate that, \
+                 go back to discovered and stage it",
+                self.runner.name()
+            )));
+        }
+        repaired?;
         match self.loaded() {
             true => Ok(()),
             false => Err(io::Error::other(

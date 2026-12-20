@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rustls::pki_types::{pem::PemObject, CertificateDer};
-use sentinella_agent::control::{connect, heartbeat};
+use sentinella_agent::control::{connect, heartbeat, report_protection};
 use sentinella_agent::discovery;
 use sentinella_agent::remediation::Remediator;
 use sentinella_agent::scope::ScopeStore;
@@ -89,7 +89,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .map_err(|e| format!("cannot take commands: {e}"))
     };
     let discovery = async {
-        tokio::join!(heartbeats, discovery::run(receiver, certificate, client));
+        tokio::join!(
+            heartbeats,
+            report_protection(client.clone(), remediator.reports()),
+            discovery::run(receiver, certificate, client),
+        );
         Ok(())
     };
     // In this order: what was in place before a restart is read before any command can come in.
