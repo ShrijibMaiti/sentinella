@@ -147,7 +147,10 @@ mod tests {
             last_seen: Utc::now(),
         };
 
-        store.record(Discovery::Connection(edge.clone())).await.unwrap();
+        store
+            .record(Discovery::Connection(edge.clone()))
+            .await
+            .unwrap();
         let mut edge2 = edge.clone();
         edge2.group = None;
         edge2.last_seen = edge.last_seen + chrono::Duration::seconds(60);
@@ -162,8 +165,16 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(rows.len(), 1, "should upsert to a single row, not duplicate");
-        assert_eq!(rows[0].kx_group.as_deref(), Some("x25519"), "kx_group must not downgrade to null");
+        assert_eq!(
+            rows.len(),
+            1,
+            "should upsert to a single row, not duplicate"
+        );
+        assert_eq!(
+            rows[0].kx_group.as_deref(),
+            Some("x25519"),
+            "kx_group must not downgrade to null"
+        );
     }
 
     #[sqlx::test(migrations = "../migrations")]
@@ -207,7 +218,10 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(row.link_type, "dynamic", "a probe must not overwrite a known link_type");
+        assert_eq!(
+            row.link_type, "dynamic",
+            "a probe must not overwrite a known link_type"
+        );
         assert_eq!(row.tls_library.as_deref(), Some("openssl"));
 
         store
@@ -230,9 +244,23 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(row.link_type, "static", "a real agent observation must replace link_type");
-        assert_eq!(row.tls_library, None, "a real agent observation replaces even to no library");
+        assert_eq!(
+            row.link_type, "static",
+            "a real agent observation must replace link_type"
+        );
+        assert_eq!(
+            row.tls_library, None,
+            "a real agent observation replaces even to no library"
+        );
 
-        let _ = finding_id(host_id, Some(id), Primitive::Rsa, None, Usage::Unknown, "x", HowFound::ActiveProbe);
+        let _ = finding_id(
+            host_id,
+            Some(id),
+            Primitive::Rsa,
+            None,
+            Usage::Unknown,
+            "x",
+            HowFound::ActiveProbe,
+        );
     }
 }
