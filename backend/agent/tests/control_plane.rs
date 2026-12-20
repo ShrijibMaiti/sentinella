@@ -15,7 +15,7 @@ use sentinella_agent::discovery;
 use sentinella_agent::remediation::Remediator;
 use sentinella_agent::scope::{OfferError, ScopeStore};
 use sentinella_control_plane::findings::{Discovery, Store};
-use sentinella_control_plane::{authorizer::Authorizer, grpc};
+use sentinella_control_plane::{agents::Agents, authorizer::Authorizer, grpc};
 use sentinella_crypto::scope::{Denied, ScopeError};
 use sentinella_crypto::signing::SigningKey;
 use sentinella_proto::v1::observation::Kind;
@@ -212,6 +212,22 @@ async fn agent_discovers_and_reports_once_it_has_a_scope() {
         (Primitive::Ec, Some("P-256"), None, file, scan),
     ];
     assert_eq!(findings, expected);
+}
+
+/// Something else may be on the agent's port, or the agent may hang.
+#[tokio::test]
+async fn control_plane_gives_up_on_a_silent_agent() {
+    let ca = Ca::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut host = entry(443);
+    host.addresses = vec![[127, 0, 0, 1].into()];
+    let scope = verify(sign_hosts(&scope_key(), 1, vec![host]));
+    let authorizer = Arc::new(Authorizer::new(scope));
+    let agents = Agents::new(authorizer, ca.certificate(), ca.issue("control-plane.test"))
+        .with_port(listener.local_addr().unwrap().port());
+    let waiting = tokio::time::timeout(Duration::from_secs(20), agents.handshakes(HOST));
+    let error = waiting.await.expect("still waiting").err().unwrap();
+    assert_eq!(error.code(), Code::Unavailable);
 }
 
 /// After a restart without the certificates that the proxy needs.
