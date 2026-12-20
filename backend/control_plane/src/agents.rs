@@ -1,5 +1,6 @@
 //! Commands to agents, and the handshakes they report back. Both go through the authorizer.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,14 +9,16 @@ use sentinella_crypto::install_pqc_only;
 use sentinella_proto::v1::agent_client::AgentClient;
 use sentinella_proto::v1::{self, RemediationCmd, RemediationResult, StreamHandshakesRequest};
 use sentinella_proto::AGENT_PORT;
-use sentinella_types::event::HandshakeEvent;
+use sentinella_types::event::{HandshakeEvent, HandshakeFailure};
 use sentinella_types::id::service_id;
 use sentinella_types::scope::ScopeEntry;
 use sentinella_types::service::Proto;
+use tokio::sync::broadcast;
+use tokio::task::JoinSet;
 use tokio_stream::{Stream, StreamExt};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tonic::Status;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::authorizer::Authorizer;
@@ -23,6 +26,12 @@ use crate::findings::{check_length, MAX_NAME};
 
 /// Staging makes several connections to a service that may be slow.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// For each address of a host.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to leave a host alone whose handshakes cannot be watched.
+const RETRY: Duration = Duration::from_secs(5);
 
 pub struct Agents {
     authorizer: Arc<Authorizer>,
@@ -67,7 +76,9 @@ impl Agents {
 
         let (id, to) = (command.remediation_id.clone(), command.to());
         info!(actor, host = %host.fqdn, port, id, ?to, "remediation requested");
-        let mut client = self.connect(host).await?;
+        let client = self.connect(host).await;
+        let mut client =
+            client.inspect_err(|error| warn!(actor, %error, "cannot give the command"))?;
         let result = tokio::time::timeout(COMMAND_TIMEOUT, client.execute_remediation(command));
         let result = result.await.map_err(|_| {
             Status::deadline_exceeded("the agent did not answer in time, so repeat the command")
@@ -100,6 +111,58 @@ impl Agents {
         }))
     }
 
+    /// Sends the handshakes of all hosts in scope to `events`, until dropped. Those made while there
+    /// is no connection to their agent are lost. Never finishes, unless the scope has no hosts.
+    pub async fn watch(self: Arc<Self>, events: broadcast::Sender<HandshakeEvent>) {
+        let mut hosts = JoinSet::new();
+        for host in &self.authorizer.scope().manifest().hosts {
+            hosts.spawn(self.clone().watch_host(host.clone(), events.clone()));
+        }
+        hosts.join_all().await;
+    }
+
+    async fn watch_host(
+        self: Arc<Self>,
+        host: ScopeEntry,
+        events: broadcast::Sender<HandshakeEvent>,
+    ) {
+        let agent = &host.fqdn;
+        // Not every host in scope has an agent, so this is not worth repeating.
+        let mut warned = false;
+        loop {
+            let error = match self.handshakes(host.host_id).await {
+                Ok(handshakes) => {
+                    info!(agent, "watching handshakes");
+                    warned = false;
+                    let mut handshakes = pin!(handshakes);
+                    loop {
+                        match handshakes.next().await {
+                            Some(Ok(event)) => {
+                                match event.failure {
+                                    Some(HandshakeFailure::Service) => {
+                                        warn!(agent, ?event, "a service failed its proxy")
+                                    }
+                                    _ => debug!(agent, ?event, "handshake"),
+                                }
+                                // No one may be listening.
+                                let _ = events.send(event);
+                            }
+                            Some(Err(error)) => break error,
+                            None => break Status::unavailable("the agent ended the stream"),
+                        }
+                    }
+                }
+                Err(error) => error,
+            };
+            match warned {
+                false => warn!(agent, %error, "cannot watch handshakes, will keep trying"),
+                true => debug!(agent, %error, "still cannot watch handshakes"),
+            }
+            warned = true;
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+
     /// At one of the addresses in the signed scope, whatever DNS says.
     async fn connect(&self, host: &ScopeEntry) -> Result<AgentClient<Channel>, Status> {
         let mut last_error = "its scope entry has no address".to_owned();
@@ -108,18 +171,18 @@ impl Agents {
             let channel = async {
                 Endpoint::from_shared(format!("https://{address}"))?
                     .tls_config(self.tls.clone().domain_name(&host.fqdn))?
-                    .connect_timeout(Duration::from_secs(5))
                     // Notices an agent that vanished while a stream is idle.
                     .http2_keep_alive_interval(Duration::from_secs(30))
                     .connect()
                     .await
             };
-            match channel.await {
-                Ok(channel) => return Ok(AgentClient::new(channel)),
-                Err(error) => last_error = format!("{address}: {error:?}"),
+            // Around all of it, because tonic's own timeout does not cover the TLS handshake.
+            match tokio::time::timeout(CONNECT_TIMEOUT, channel).await {
+                Ok(Ok(channel)) => return Ok(AgentClient::new(channel)),
+                Ok(Err(error)) => last_error = format!("{address}: {error:?}"),
+                Err(_) => last_error = format!("{address}: no answer in time"),
             }
         }
-        warn!(agent = %host.fqdn, last_error, "cannot reach the agent");
         let reason = format!("cannot reach the agent on {}: {last_error}", host.fqdn);
         Err(Status::unavailable(reason))
     }
