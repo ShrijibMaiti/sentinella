@@ -1,3 +1,8 @@
+#![expect(
+    dead_code,
+    reason = "auth, the stream and the ledger are not wired up yet"
+)]
+
 mod routes {
     pub mod auth;
     pub mod cbom;
@@ -79,6 +84,7 @@ fn app() -> Router {
         .route("/api/health", get(routes::health::health_check))
         .route("/api/stream", get(sse::event_stream))
         .fallback(fallback)
+        .method_not_allowed_fallback(method_not_allowed)
 }
 
 #[tokio::main]
@@ -92,9 +98,18 @@ async fn main() {
     axum::serve(listener, app()).await.expect("Server failed");
 }
 
-async fn fallback() -> StatusCode {
-    StatusCode::NOT_FOUND
+async fn fallback() -> impl axum::response::IntoResponse {
+    errors::ApiError::not_found("no such route")
 }
+
+async fn method_not_allowed() -> impl axum::response::IntoResponse {
+    errors::ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "method not allowed",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::app;
@@ -150,27 +165,46 @@ mod tests {
         ];
 
         for (method, uri) in routes {
-            let (status, _) = request(method.clone(), uri, "{}").await;
+            let (status, body) = request(method.clone(), uri, "{}").await;
+
             assert_ne!(
                 status,
                 StatusCode::NOT_FOUND,
                 "{method} {uri} was not registered"
             );
+
             assert_ne!(
                 status,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "{method} {uri} has the wrong method"
             );
+
+            if !status.is_success() {
+                assert!(
+                    body.contains(r#""error""#),
+                    "{method} {uri} returned {status} without standard error body: {body}"
+                );
+            }
         }
 
-        let (status, _) = request(Method::GET, "/api/findings/not-a-uuid", "").await;
+        // Invalid path parameter
+        let (status, body) = request(Method::GET, "/api/findings/not-a-uuid", "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains(r#""error""#));
 
+        // Malformed JSON
         let (status, body) = request(Method::POST, "/api/auth/login", "{invalid").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains(r#""error""#));
 
-        let (status, _) = request(Method::GET, "/api/unknown-route", "").await;
+        // Unknown route
+        let (status, body) = request(Method::GET, "/api/unknown-route", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains(r#""error""#));
+
+        // Wrong HTTP method
+        let (status, body) = request(Method::GET, "/api/auth/login", "").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(body.contains(r#""error""#));
     }
 }

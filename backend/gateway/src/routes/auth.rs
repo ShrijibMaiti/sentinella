@@ -1,4 +1,4 @@
-use axum::{http::StatusCode, response::IntoResponse};
+use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,6 @@ pub async fn refresh() -> impl IntoResponse {
 }
 
 /// `POST /api/auth/logout` — clears the refresh cookie. `204` on success once implemented.
-pub async fn logout() -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+pub async fn logout() -> impl IntoResponse {
+    ApiError::not_implemented("logout lands with Day 2 auth work")
 }
