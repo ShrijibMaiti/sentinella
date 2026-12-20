@@ -14,7 +14,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::sign::CertifiedKey;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, NamedGroup,
+    SignatureScheme,
 };
 use sentinella_crypto::hybrid_provider;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -114,10 +115,11 @@ impl ResolvesClientCert for NoCertificate {
 }
 
 fn config(
+    provider: CryptoProvider,
     trust: Trust,
     mark: Option<u16>,
 ) -> Result<(ClientConfig, Arc<KeyVerifier>, Arc<NoCertificate>), TlsError> {
-    let provider = Arc::new(hybrid_provider());
+    let provider = Arc::new(provider);
     let algorithms = &provider.signature_verification_algorithms;
     let mut schemes = algorithms.supported_schemes();
     schemes.extend(mark.map(SignatureScheme::Unknown));
@@ -138,23 +140,30 @@ fn config(
 /// Accepts only servers that prove they hold one of `keys`. `mark` is for connections that are
 /// not made for a client.
 pub fn only(keys: Keys, mark: Option<u16>) -> Result<ClientConfig, TlsError> {
-    Ok(config(Trust::Only(keys), mark)?.0)
+    Ok(config(hybrid_provider(), Trust::Only(keys), mark)?.0)
 }
 
-/// Finds out which keys the service uses: by default, and for each of `names`.
+/// Like `only`, but for a client of yesterday.
+pub fn only_classical(keys: Keys, mark: Option<u16>) -> Result<ClientConfig, TlsError> {
+    let mut provider = hybrid_provider();
+    let groups = &mut provider.kx_groups;
+    groups.retain(|group| group.name() != NamedGroup::X25519MLKEM768);
+    Ok(config(provider, Trust::Only(keys), mark)?.0)
+}
+
+/// Finds out which keys the service uses: by default, and for each of `names`. Also whether it
+/// asks for client certificates.
 // shortcut: a key that changes later is only accepted if the proxy was given the same one.
 // Otherwise the service has to be staged again. Check against a CA once that gets in the way.
-pub async fn learn(to: SocketAddr, names: &BTreeSet<String>) -> Result<Keys, Error> {
-    let (config, verifier, asked) = config(Trust::Learn(Mutex::default()), None)?;
+pub async fn learn(to: SocketAddr, names: &BTreeSet<String>) -> Result<(Keys, bool), Error> {
+    let trust = Trust::Learn(Mutex::default());
+    let (config, verifier, asked) = config(hybrid_provider(), trust, None)?;
     let mut last_error = None;
     let names = names.iter().filter_map(|name| name.clone().try_into().ok());
     for name in std::iter::once(ServerName::from(to.ip())).chain(names) {
         let stream = connect(to, None).await?;
         let failed = handshake(config.clone(), name, stream).await.err();
         last_error = failed.or(last_error);
-        if asked.0.load(Ordering::Relaxed) {
-            return Err("it asks for client certificates, which a proxy cannot pass on".into());
-        }
     }
     let Trust::Learn(keys) = &verifier.trust else {
         unreachable!("set above")
@@ -163,7 +172,7 @@ pub async fn learn(to: SocketAddr, names: &BTreeSet<String>) -> Result<Keys, Err
     match last_error {
         // Some servers refuse names they do not know, or clients that send none.
         Some(error) if keys.is_empty() => Err(error.into()),
-        _ => Ok(keys),
+        _ => Ok((keys, asked.0.load(Ordering::Relaxed))),
     }
 }
 

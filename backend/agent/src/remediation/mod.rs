@@ -2,12 +2,14 @@
 //!
 //! Every step either completes or is undone, and what is in place survives a restart.
 
+pub mod interposer;
 pub mod proxy;
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -19,12 +21,14 @@ use sentinella_types::scope::ScopeEntry;
 use sentinella_types::service::Proto;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex};
+use tokio::task::block_in_place;
 use tokio::time::timeout;
 use tonic::Status;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use self::proxy::{redirect, Brokered, Error, Keys, Policy, Proxy};
+use self::interposer::Target;
+use self::proxy::{redirect, terminator, Brokered, Error, Keys, Policy, Proxy};
 use crate::scope::replace_file;
 
 /// No listener can have this port, so strict rules pointing to it refuse everyone.
@@ -40,6 +44,9 @@ struct Record {
     /// Where the service itself was found, and the keys it identified itself with.
     service: SocketAddr,
     keys: Keys,
+    /// Set if the interposer migrates it, not the proxy.
+    #[serde(default)]
+    interposed: Option<Target>,
 }
 
 impl Record {
@@ -56,6 +63,11 @@ impl Record {
         }
     }
 
+    /// What the interposer has to see to. Without one, the service is as it was.
+    fn interposer_policy(&self) -> Option<Policy> {
+        self.diverts().then(|| self.policy())
+    }
+
     fn port(&self) -> u16 {
         self.service.port()
     }
@@ -63,8 +75,24 @@ impl Record {
 
 struct Migration {
     record: Record,
-    /// `None` if it could not be started again after a restart.
+    /// `None` if it could not be started again after a restart, or the interposer does the work.
     proxy: Option<Proxy>,
+}
+
+impl Migration {
+    /// Makes sure that clients get what the state promises.
+    fn reinstate(&self) -> io::Result<()> {
+        let record = &self.record;
+        match (&record.interposed, &self.proxy) {
+            (Some(target), _) => block_in_place(|| target.keep(record.interposer_policy())),
+            (None, Some(proxy)) => {
+                proxy.set_policy(record.policy());
+                route(record, proxy)
+            }
+            // Cut off.
+            (None, None) => redirect::install(record.port(), NO_PROXY, true),
+        }
+    }
 }
 
 pub struct Remediator {
@@ -114,6 +142,13 @@ impl Remediator {
         let mut migrations = self.migrations.lock().await;
         for record in self.read()? {
             let port = record.port();
+            if record.interposed.is_some() {
+                let proxy = None;
+                let migration = Migration { record, proxy };
+                log_failure(port, migration.reinstate());
+                migrations.insert(port, migration);
+                continue;
+            }
             match self.resume(&record).await {
                 Ok(proxy) => {
                     info!(port, state = %record.state, "resumed");
@@ -140,15 +175,8 @@ impl Remediator {
             }
             migrations = self.migrations.lock().await;
             // Other software may have flushed them, which would strip services of their protection.
-            for (port, Migration { record, proxy }) in migrations.iter() {
-                let restored = match proxy {
-                    Some(proxy) if record.diverts() => route(record, proxy),
-                    Some(_) => Ok(()),
-                    None => redirect::install(*port, NO_PROXY, true),
-                };
-                if let Err(error) = restored {
-                    error!(port, %error, "cannot renew the rules");
-                }
+            for (port, migration) in migrations.iter() {
+                log_failure(*port, migration.reinstate());
             }
         }
     }
@@ -212,16 +240,16 @@ impl Remediator {
 
         let mut migrations = self.migrations.lock().await;
         let result = match class {
-            RemediationClass::Proxy => {
+            RemediationClass::Proxy | RemediationClass::Interposer => {
                 let goal = Goal {
                     id,
+                    interpose: class == RemediationClass::Interposer,
                     from,
                     to,
                     non_downgradable: command.non_downgradable,
                 };
                 self.advance(&mut migrations, &host, port, goal).await
             }
-            RemediationClass::Interposer => Err("this agent has no interposer yet".into()),
             RemediationClass::Plan => Err("a plan is carried out by people".into()),
         };
         let state = state(&migrations, port);
@@ -280,10 +308,16 @@ impl Remediator {
                 let id = record.remediation_id;
                 return Err(format!("remediation {id} is open for this service").into());
             }
+            if record.interposed.is_some() != goal.interpose {
+                return Err("it was staged with the other class, so go back first".into());
+            }
         }
-        let repeated = existing.is_none_or(|m| {
-            m.record.non_downgradable == goal.non_downgradable && m.proxy.is_some()
-        });
+        let in_place = |m: &Migration| match &m.record.interposed {
+            Some(target) => !m.record.diverts() || target.loaded(),
+            None => m.proxy.is_some(),
+        };
+        let repeated = existing
+            .is_none_or(|m| m.record.non_downgradable == goal.non_downgradable && in_place(m));
         if current == goal.to && repeated {
             return Ok(());
         }
@@ -301,10 +335,13 @@ impl Remediator {
             return Err(format!("cannot skip from {current} to {}", goal.to).into());
         }
 
+        if goal.interpose {
+            return self.interpose(migrations, host, port, goal).await;
+        }
         let previous = migrations.remove(&port);
         let (record, proxy) = match &previous {
             Some(Migration { record, proxy }) => (record.clone(), proxy.as_ref()),
-            None => (self.stage(host, port, goal.id).await?, None),
+            None => (self.stage(host, port, &goal).await?, None),
         };
         let record = Record {
             state: goal.to,
@@ -334,19 +371,87 @@ impl Remediator {
         }
     }
 
+    /// A forward step may restart the service, if the shim is not in it yet.
+    async fn interpose(
+        &self,
+        migrations: &mut BTreeMap<u16, Migration>,
+        host: &ScopeEntry,
+        port: u16,
+        goal: Goal,
+    ) -> Result<(), Error> {
+        let previous = migrations.get(&port).map(|m| m.record.clone());
+        let record = match &previous {
+            Some(record) => record.clone(),
+            None => self.stage(host, port, &goal).await?,
+        };
+        let forward = previous.as_ref().is_none_or(|p| goal.to >= p.state);
+        let record = Record {
+            state: goal.to,
+            non_downgradable: goal.non_downgradable,
+            ..record
+        };
+        let target = record.interposed.clone().expect("staged for it");
+        let mut restarted = false;
+        let attempt = async {
+            block_in_place(|| target.put(record.interposer_policy()))?;
+            if let Some(policy) = record.interposer_policy().filter(|_| forward) {
+                if !target.loaded() {
+                    restarted = true;
+                    info!(port, "restarting the service with the shim");
+                    block_in_place(|| target.restart())?;
+                }
+                let (service, keys) = (record.service, &record.keys);
+                interposer::check(service, &host.fqdn, keys, policy, restarted).await?;
+                if !target.loaded() {
+                    return Err("the service does not load the shim, so use the proxy".into());
+                }
+            }
+            let others = migrations.values().map(|m| &m.record);
+            let others = others.filter(|other| other.port() != port);
+            Ok::<_, Error>(self.write(others.chain([&record]))?)
+        };
+        if let Err(error) = attempt.await {
+            let before = previous.as_ref().and_then(Record::interposer_policy);
+            let restored = block_in_place(|| {
+                target.put(before)?;
+                match restarted {
+                    // So that nothing of the attempt is left in it.
+                    true => target.restart(),
+                    false => Ok(()),
+                }
+            });
+            return Err(match restored {
+                Ok(()) => error,
+                Err(e) => format!("{error}, and cannot go back to the previous state: {e}").into(),
+            });
+        }
+        let proxy = None;
+        migrations.insert(port, Migration { record, proxy });
+        Ok(())
+    }
+
     /// Looks at the service without changing anything.
-    async fn stage(&self, host: &ScopeEntry, port: u16, id: Uuid) -> Result<Record, Error> {
+    async fn stage(&self, host: &ScopeEntry, port: u16, goal: &Goal) -> Result<Record, Error> {
         let loopback = Ipv4Addr::LOCALHOST.into();
         let addresses = std::iter::once(loopback).chain(host.addresses.iter().copied());
         let service = proxy::find(addresses.map(|ip| SocketAddr::new(ip, port))).await;
         let service = service.map_err(|e| format!("nothing to proxy on port {port}: {e}"))?;
-        let keys = proxy::inspect(service, self.certificates(port)).await;
+        let (keys, interposed) = match goal.interpose {
+            false => (proxy::inspect(service, self.certificates(port)).await, None),
+            true => {
+                let target = block_in_place(|| Target::find(port));
+                let target = target.map_err(|e| format!("the interposer cannot do this: {e}"))?;
+                let learned = terminator::learn(service, &[host.fqdn.clone()].into()).await;
+                (learned.map(|(keys, _)| keys), Some(target))
+            }
+        };
         Ok(Record {
-            remediation_id: id,
+            remediation_id: goal.id,
             state: State::Staged,
             non_downgradable: false,
             service,
-            keys: keys.map_err(|e| format!("the service cannot be proxied: {e}"))?,
+            keys: keys.map_err(|e| format!("the service cannot be migrated: {e}"))?,
+            interposed,
         })
     }
 
@@ -382,14 +487,7 @@ impl Remediator {
         error: Error,
     ) -> Error {
         let restored = match &previous {
-            Some(Migration { record, proxy }) => match proxy {
-                Some(proxy) => {
-                    proxy.set_policy(record.policy());
-                    route(record, proxy)
-                }
-                // Cut off, as before.
-                None => redirect::install(port, NO_PROXY, true),
-            },
+            Some(migration) => migration.reinstate(),
             None => redirect::remove(port),
         };
         if let Some(previous) = previous {
@@ -409,7 +507,10 @@ impl Remediator {
     ) -> Result<(), Error> {
         // In this order, a crash halfway brings the proxy back rather than leaving rules behind
         // that no one knows about.
-        redirect::remove(port)?;
+        match migrations.get(&port).map(|m| &m.record.interposed) {
+            Some(Some(target)) => block_in_place(|| target.put(None))?,
+            _ => redirect::remove(port)?,
+        }
         let others = migrations.iter().filter(|(p, _)| **p != port);
         let written = self.write(others.map(|(_, migration)| &migration.record));
         let previous = migrations.remove(&port);
@@ -436,12 +537,14 @@ impl Remediator {
 
 fn log_failure(port: u16, result: io::Result<()>) {
     if let Err(error) = result {
-        error!(port, %error, "cannot change the rules either");
+        error!(port, %error, "cannot give clients what the state promises");
     }
 }
 
 struct Goal {
     id: Uuid,
+    /// With the interposer, rather than the proxy.
+    interpose: bool,
     from: State,
     to: State,
     non_downgradable: bool,
@@ -459,5 +562,29 @@ fn route(record: &Record, proxy: &Proxy) -> io::Result<()> {
     match record.diverts() {
         true => redirect::install(record.port(), proxy.listen(), strict),
         false => redirect::remove(record.port()),
+    }
+}
+
+/// Runs a program of this host and waits for it.
+fn run(program: &str, arguments: &[&str], input: &str) -> io::Result<()> {
+    let mut child = Command::new(program)
+        .args(arguments)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot run {program}: {e}")))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // If it stops reading early, its own message says why.
+    let _ = stdin.write_all(input.as_bytes());
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(io::Error::other(format!(
+            "{program} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
     }
 }
