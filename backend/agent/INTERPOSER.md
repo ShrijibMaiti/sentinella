@@ -41,8 +41,9 @@ client, stay as they are.
 - With systemd, `/etc/systemd/system/<unit>.d/sentinella.conf`. With Docker, `/etc/ld.so.preload` in the
   container. Going back removes the first and empties the second, so the next start is without the library.
 
-The agent checks every minute that these are in place. It never restarts a service unasked, so if one
-runs without the library, it logs an error until the last command is repeated.
+The agent checks every minute that these are in place, and [reports](PROXY.md#lost-protection) if the
+service runs without the library. It never restarts a service unasked: repeat the last command to have
+it do so.
 
 ## Limits
 
@@ -54,8 +55,8 @@ runs without the library, it logs an error until the last command is repeated.
 - A program that does not hand its connections to OpenSSL directly, such as Apache or HAProxy, is
   supported only if it listens on a single port.
 - A Docker container that is replaced by a new one, as `docker compose up` does after a change, loses
-  the library and is classical again, **also with `non_downgradable`**. The agent logs this, but does
-  not tell the control plane. Go back to `discovered`, then stage the new container.
+  the library and is classical again, **also with `non_downgradable`**. The agent reports it within a
+  minute. Go back to `discovered`, then stage the new container.
 - If someone deletes the library, the service starts without it, and classical.
 - Not supported: containers with musl (Alpine), read-only containers, Kubernetes, Podman, and services
   that preload something else already.
