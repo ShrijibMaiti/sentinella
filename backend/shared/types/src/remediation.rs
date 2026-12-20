@@ -41,6 +41,26 @@ pub struct Remediation {
     pub closed_at: Option<DateTime<Utc>>,
 }
 
+/// Whether a service that is `staged` or further has what its state promises, as its own agent last
+/// found. There is one per service. Also the payload of the SSE event
+/// `migration.protection_changed`, for when `state` or `problem` is not what it was.
+///
+/// Agents report every minute. If `checked_at` is more than three minutes old, or a service in
+/// `hybrid` or further has none at all, nobody knows whether it is protected: show that as a
+/// problem too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Protection {
+    pub service_id: Uuid,
+    /// As the agent has it. Ignore the report if this is not the service's open remediation.
+    pub remediation_id: Uuid,
+    /// The state the agent holds the service to. [`Remediation::state`] should be the same.
+    pub state: State,
+    /// Why clients may not get what `state` promises, for people to read. `None` if they do.
+    pub problem: Option<String>,
+    /// When the control plane heard it.
+    pub checked_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanItem {
     pub id: Uuid,

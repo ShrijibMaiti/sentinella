@@ -15,14 +15,16 @@ use std::time::Duration;
 use chrono::Utc;
 use rustls::pki_types::CertificateDer;
 use sentinella_crypto::scope::VerifiedScope;
-use sentinella_proto::v1::{self, RemediationCmd, RemediationResult};
+use sentinella_proto::v1::observation::Kind;
+use sentinella_proto::v1::{self, Observation, ObservedProtection, ServiceKey};
+use sentinella_proto::v1::{RemediationCmd, RemediationResult};
 use sentinella_types::remediation::{RemediationClass, State};
 use sentinella_types::scope::ScopeEntry;
 use sentinella_types::service::Proto;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch, Mutex};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio::task::block_in_place;
-use tokio::time::timeout;
+use tokio::time::sleep;
 use tonic::Status;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -33,7 +35,7 @@ use crate::scope::replace_file;
 
 /// No listener can have this port, so strict rules pointing to it refuse everyone.
 const NO_PROXY: u16 = 1;
-const RULES_REFRESH: Duration = Duration::from_secs(60);
+const REFRESH: Duration = Duration::from_secs(60);
 
 /// One migrated service, as kept on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,11 @@ impl Record {
         }
     }
 
+    /// Whether classical clients have to be kept out, even if that means everyone.
+    fn strict(&self) -> bool {
+        self.diverts() && self.policy() == Policy::Require
+    }
+
     /// What the interposer has to see to. Without one, the service is as it was.
     fn interposer_policy(&self) -> Option<Policy> {
         self.diverts().then(|| self.policy())
@@ -75,12 +82,12 @@ impl Record {
 
 struct Migration {
     record: Record,
-    /// `None` if it could not be started again after a restart, or the interposer does the work.
+    /// `None` if it has not been started again since a restart, or the interposer does the work.
     proxy: Option<Proxy>,
 }
 
 impl Migration {
-    /// Makes sure that clients get what the state promises.
+    /// Without a proxy that should be there, clients get the service, or nothing if it is strict.
     fn reinstate(&self) -> io::Result<()> {
         let record = &self.record;
         match (&record.interposed, &self.proxy) {
@@ -89,8 +96,8 @@ impl Migration {
                 proxy.set_policy(record.policy());
                 route(record, proxy)
             }
-            // Cut off.
-            (None, None) => redirect::install(record.port(), NO_PROXY, true),
+            (None, None) if record.strict() => redirect::install(record.port(), NO_PROXY, true),
+            (None, None) => redirect::remove(record.port()),
         }
     }
 }
@@ -103,6 +110,8 @@ pub struct Remediator {
     scopes: watch::Receiver<Option<VerifiedScope>>,
     migrations: Mutex<BTreeMap<u16, Migration>>,
     brokered: broadcast::Sender<Brokered>,
+    reports: watch::Sender<Vec<Observation>>,
+    commanded: Notify,
 }
 
 impl Remediator {
@@ -117,6 +126,8 @@ impl Remediator {
             scopes,
             migrations: Mutex::default(),
             brokered: broadcast::Sender::new(4096),
+            reports: watch::Sender::default(),
+            commanded: Notify::new(),
         }
     }
 
@@ -125,15 +136,20 @@ impl Remediator {
         self.brokered.subscribe()
     }
 
+    /// Whether each migrated service has what its state promises, renewed every minute and after
+    /// every command.
+    pub fn reports(&self) -> watch::Receiver<Vec<Observation>> {
+        self.reports.subscribe()
+    }
+
     pub fn host_id(&self) -> Option<Uuid> {
         let scope = self.scopes.borrow();
         let host = scope.as_ref()?.host_for_certificate(&self.certificate)?;
         Some(host.host_id)
     }
 
-    /// Puts back what was in place before a restart, then withdraws from services that a newer
-    /// scope no longer lists, and keeps the rules in place. Commands wait until the first part is
-    /// done.
+    /// Puts back what was in place before a restart, and keeps it in place. Withdraws from services
+    /// that a newer scope no longer lists. Commands wait until the first round is done.
     ///
     /// An expired scope allows nothing new, but undoes nothing either: otherwise keeping the
     /// agent from its control plane for long enough would be a way to downgrade a service.
@@ -141,50 +157,71 @@ impl Remediator {
         let mut scopes = self.scopes.clone();
         let mut migrations = self.migrations.lock().await;
         for record in self.read()? {
-            let port = record.port();
-            if record.interposed.is_some() {
-                let proxy = None;
-                let migration = Migration { record, proxy };
-                log_failure(port, migration.reinstate());
-                migrations.insert(port, migration);
-                continue;
-            }
-            match self.resume(&record).await {
-                Ok(proxy) => {
-                    info!(port, state = %record.state, "resumed");
-                    let proxy = Some(proxy);
-                    migrations.insert(port, Migration { record, proxy });
-                }
-                Err(error) if record.policy() == Policy::Require && record.diverts() => {
-                    error!(port, %error, "cannot resume the proxy, so the service is cut off");
-                    log_failure(port, redirect::install(port, NO_PROXY, true));
-                    let proxy = None;
-                    migrations.insert(port, Migration { record, proxy });
-                }
-                Err(error) => {
-                    error!(port, %error, "cannot resume the proxy, clients reach the service");
-                    log_failure(port, redirect::remove(port));
-                }
-            }
+            let proxy = None;
+            migrations.insert(record.port(), Migration { record, proxy });
         }
         loop {
             self.withdraw(&mut migrations).await;
+            let mut reports = vec![];
+            for (port, migration) in migrations.iter_mut() {
+                let problem = self.look_after(migration).await.err();
+                if let Some(error) = &problem {
+                    error!(port, %error, "clients may not get what the state promises");
+                }
+                let problem = problem.map(|e| e.to_string());
+                reports.extend(self.report(&migration.record, problem));
+            }
+            self.reports.send_replace(reports);
             drop(migrations);
-            if let Ok(Err(_)) = timeout(RULES_REFRESH, scopes.changed()).await {
-                return Ok(());
+            tokio::select! {
+                changed = scopes.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                () = self.commanded.notified() => {}
+                () = sleep(REFRESH) => {}
             }
             migrations = self.migrations.lock().await;
-            // Other software may have flushed them, which would strip services of their protection.
-            for (port, migration) in migrations.iter() {
-                log_failure(*port, migration.reinstate());
-            }
         }
     }
 
-    async fn resume(&self, record: &Record) -> Result<Proxy, Error> {
-        let proxy = self.start(record).await?;
-        route(record, &proxy)?;
-        Ok(proxy)
+    /// Puts right what is not as it should be, such as rules that other software has flushed, or a
+    /// proxy that is not running since a restart. An error says what clients may get instead.
+    async fn look_after(&self, migration: &mut Migration) -> Result<(), Error> {
+        let record = &migration.record;
+        if record.interposed.is_none() && migration.proxy.is_none() {
+            match self.start(record).await {
+                Ok(proxy) => {
+                    info!(port = record.port(), state = %record.state, "resumed");
+                    migration.proxy = Some(proxy);
+                }
+                Err(error) => {
+                    migration.reinstate()?;
+                    let instead = match record.strict() {
+                        true => "all clients are refused",
+                        false => "clients reach the service as it is",
+                    };
+                    return Err(format!("{instead}: the proxy cannot start: {error}").into());
+                }
+            }
+        }
+        Ok(migration.reinstate()?)
+    }
+
+    fn report(&self, record: &Record, problem: Option<String>) -> Option<Observation> {
+        let protection = ObservedProtection {
+            service: Some(ServiceKey {
+                host_id: self.host_id()?.to_string(),
+                port: record.port().into(),
+                proto: v1::Proto::Tcp.into(),
+            }),
+            remediation_id: record.remediation_id.to_string(),
+            state: v1::State::from(record.state).into(),
+            problem,
+        };
+        let kind = Some(Kind::Protection(protection));
+        Some(Observation { kind })
     }
 
     async fn start(&self, record: &Record) -> Result<Proxy, Error> {
@@ -263,6 +300,7 @@ impl Remediator {
                 error.to_string()
             }
         };
+        self.commanded.notify_one();
         Ok(RemediationResult {
             remediation_id: id.to_string(),
             success: result.is_ok(),
@@ -272,7 +310,7 @@ impl Remediator {
     }
 
     /// The control plane checked already, but the agent trusts only the signed scope.
-    fn authorize(&self, service: v1::ServiceKey) -> Result<(ScopeEntry, u16), Status> {
+    fn authorize(&self, service: ServiceKey) -> Result<(ScopeEntry, u16), Status> {
         let refuse = |reason: &str| {
             warn!(?service, reason, "remediation refused");
             Status::permission_denied(reason)
@@ -532,12 +570,6 @@ impl Remediator {
         let records: Vec<_> = records.collect();
         let path = self.directory.join("remediations.json");
         replace_file(&path, &serde_json::to_vec_pretty(&records)?)
-    }
-}
-
-fn log_failure(port: u16, result: io::Result<()>) {
-    if let Err(error) = result {
-        error!(port, %error, "cannot give clients what the state promises");
     }
 }
 
