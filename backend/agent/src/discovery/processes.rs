@@ -1,6 +1,6 @@
 //! Which process is behind which service port, and which TLS library it uses. From /proc only.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -37,8 +37,8 @@ pub struct Server {
 #[derive(Debug, Default)]
 pub struct Snapshot {
     host_network: u32,
-    /// Ports of this host served by each process.
-    ports: HashMap<u32, BTreeSet<u16>>,
+    /// Ports each process listens on, and the ports of this host that lead there.
+    ports: HashMap<u32, BTreeMap<u16, Option<u16>>>,
     /// Container address to the host address it is published on.
     published: HashMap<SocketAddr, SocketAddr>,
     /// Addresses of each container network namespace.
@@ -163,13 +163,15 @@ impl Snapshot {
         }
         for process in processes {
             for inode in sockets(process.pid) {
-                let Some((network, port)) = listening.get(&inode) else {
+                let Some((network, own_port)) = listening.get(&inode) else {
                     continue;
                 };
-                let Some(port) = self.host_port(*network, *port) else {
+                let port = self.host_port(*network, *own_port);
+                let ports = self.ports.entry(process.pid).or_default();
+                ports.insert(*own_port, port);
+                let Some(port) = port else {
                     continue;
                 };
-                self.ports.entry(process.pid).or_default().insert(port);
                 let server = self.describe(process);
                 let known = self.servers.entry(port).or_insert_with(|| server.clone());
                 // One of several processes sharing the socket may be the one with the library.
@@ -211,7 +213,27 @@ impl Snapshot {
 
     /// Ports of this host that the process itself serves.
     pub fn ports_of(&self, pid: u32) -> impl Iterator<Item = u16> + '_ {
-        self.ports.get(&pid).into_iter().flatten().copied()
+        let ports = self.ports.get(&pid).into_iter().flatten();
+        ports.filter_map(|(_, port)| *port)
+    }
+
+    /// Ports the process listens on, as it knows them itself.
+    pub fn own_ports(&self, pid: u32) -> impl Iterator<Item = u16> + '_ {
+        self.ports
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .map(|(own, _)| *own)
+    }
+
+    /// Processes behind a port of this host, each with the port as it knows it itself.
+    pub fn listeners(&self, port: u16) -> Vec<(u32, u16)> {
+        let mut listeners = vec![];
+        for (pid, ports) in &self.ports {
+            let own = ports.iter().filter(|(_, public)| **public == Some(port));
+            listeners.extend(own.map(|(own, _)| (*pid, *own)));
+        }
+        listeners
     }
 
     /// The address other hosts know `remote` by. `None` if the connection stays inside a
@@ -353,7 +375,7 @@ impl Snapshot {
         let container = SocketAddr::from(([172, 18, 0, 2], 8443));
         Self {
             host_network: 1,
-            ports: HashMap::from([(70, BTreeSet::from([8447]))]),
+            ports: HashMap::from([(70, BTreeMap::from([(8443, Some(8447))]))]),
             published: HashMap::from([(container, ([0, 0, 0, 0], 8447).into())]),
             container_addresses: HashMap::from([(2, vec![container.ip()])]),
             ..Self::default()
