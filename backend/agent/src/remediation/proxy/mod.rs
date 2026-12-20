@@ -3,7 +3,7 @@
 
 pub mod redirect;
 mod reoriginate;
-mod terminator;
+pub(super) mod terminator;
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -92,7 +92,10 @@ pub async fn find(addresses: impl Iterator<Item = SocketAddr>) -> io::Result<Soc
 /// Connects to the service and notes its keys. Changes nothing.
 pub async fn inspect(service: SocketAddr, certificates: PathBuf) -> Result<Keys, Error> {
     let names = load(certificates).await?.names();
-    terminator::learn(service, &names).await
+    match terminator::learn(service, &names).await? {
+        (_, true) => Err("it asks for client certificates, which a proxy cannot pass on".into()),
+        (keys, false) => Ok(keys),
+    }
 }
 
 async fn load(directory: PathBuf) -> Result<Certificates, Error> {

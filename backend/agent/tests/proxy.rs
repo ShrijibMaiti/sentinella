@@ -13,23 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use common::{entry, scope_key, sign_hosts, verify, Ca, HOST};
-use rcgen::{CertificateParams, KeyPair, SignatureAlgorithm, PKCS_ECDSA_P256_SHA256};
-use rcgen::{PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_65};
+use common::{entry, scope_key, sign_hosts, verify, Agent, Ca, Identity, Operator, HOST};
+use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_65};
 use rustls::crypto::{aws_lc_rs::kx_group, CryptoProvider};
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, NamedGroup, RootCertStore, ServerConfig};
 use sentinella_agent::discovery::active_probe::Target;
-use sentinella_agent::remediation::Remediator;
-use sentinella_agent::server;
-use sentinella_control_plane::{agents::Agents, authorizer::Authorizer};
 use sentinella_crypto::hybrid_provider;
 use sentinella_crypto::scope::VerifiedScope;
-use sentinella_proto::v1::{self, RemediationCmd, RemediationResult, ServiceKey};
+use sentinella_proto::v1::RemediationClass;
 use sentinella_types::event::HandshakeFailure;
 use sentinella_types::finding::{Primitive, Usage};
 use sentinella_types::id::service_id;
-use sentinella_types::remediation::State::{self, *};
+use sentinella_types::remediation::State::*;
 use sentinella_types::service::Proto;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -106,29 +102,12 @@ fn run_in_a_namespace(setup: &str, test: &str) {
 /// What a client got: the group, which certificate and the application protocol.
 type Seen = (NamedGroup, &'static str, Option<Vec<u8>>);
 
-struct Identity {
-    certificate: CertificateDer<'static>,
-    pem: String,
-    key: KeyPair,
-}
-
-impl Identity {
-    fn new(algorithm: &'static SignatureAlgorithm) -> Self {
-        let key = KeyPair::generate_for(algorithm).unwrap();
-        let parameters = CertificateParams::new([NAME.to_owned()]).unwrap();
-        let signed = parameters.self_signed(&key).unwrap();
-        Self {
-            certificate: signed.der().clone(),
-            pem: signed.pem(),
-            key,
-        }
-    }
-
-    fn write(&self, directory: &Path, name: &str) {
-        std::fs::create_dir_all(directory).unwrap();
-        std::fs::write(directory.join(format!("{name}.crt")), &self.pem).unwrap();
-        let key = self.key.serialize_pem();
-        std::fs::write(directory.join(format!("{name}.key")), key).unwrap();
+fn proxy_operator(ca: &Ca, scope: VerifiedScope) -> Operator<'_> {
+    Operator {
+        ca,
+        scope,
+        class: RemediationClass::Proxy,
+        port: PORT,
     }
 }
 
@@ -298,98 +277,6 @@ async fn echo(stream: &mut TlsStream<TcpStream>) {
     assert!(sent == received);
 }
 
-/// One run of the agent. Dropping it is a crash: nothing is cleaned up.
-struct Agent {
-    tasks: Vec<JoinHandle<()>>,
-    port: u16,
-}
-
-impl Agent {
-    async fn start(
-        ca: &Ca,
-        directory: &Path,
-        scope: watch::Receiver<Option<VerifiedScope>>,
-    ) -> Self {
-        let (identity, certificate) = ca.issue_with_der("agent.test");
-        let remediator = Remediator::new(directory.to_owned(), certificate, scope);
-        let remediator = Arc::new(remediator);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let serving = server::serve(
-            listener,
-            ca.certificate(),
-            identity,
-            "control-plane.test".to_owned(),
-            remediator.clone(),
-        );
-        let tasks = vec![
-            tokio::spawn(async move { remediator.run().await.unwrap() }),
-            tokio::spawn(async move { serving.await.unwrap() }),
-        ];
-        Self { tasks, port }
-    }
-}
-
-impl Drop for Agent {
-    fn drop(&mut self) {
-        self.tasks.iter().for_each(JoinHandle::abort);
-    }
-}
-
-struct Operator<'a> {
-    ca: &'a Ca,
-    scope: VerifiedScope,
-}
-
-impl Operator<'_> {
-    fn agents(&self, agent: &Agent, name: &str) -> Agents {
-        let authorizer = Arc::new(Authorizer::new(self.scope.clone()));
-        Agents::new(authorizer, self.ca.certificate(), self.ca.issue(name)).with_port(agent.port)
-    }
-
-    async fn order(
-        &self,
-        agent: &Agent,
-        from: State,
-        to: State,
-        non_downgradable: bool,
-    ) -> RemediationResult {
-        let agents = self.agents(agent, "control-plane.test");
-        let command = command(PORT, from, to, non_downgradable);
-        agents.execute("operator", command).await.unwrap()
-    }
-
-    async fn step(&self, agent: &Agent, from: State, to: State) {
-        let result = self.order(agent, from, to, false).await;
-        assert_eq!((result.success, state(&result)), (true, to), "{result:?}");
-    }
-
-    async fn fail(&self, agent: &Agent, from: State, to: State, stays: State, why: &str) {
-        let result = self.order(agent, from, to, false).await;
-        assert_eq!((result.success, state(&result)), (false, stays));
-        assert!(result.detail.contains(why), "{}", result.detail);
-    }
-}
-
-fn state(result: &RemediationResult) -> State {
-    result.state().try_into().unwrap()
-}
-
-fn command(port: u16, from: State, to: State, non_downgradable: bool) -> RemediationCmd {
-    RemediationCmd {
-        remediation_id: Uuid::from_u128(9).to_string(),
-        service: Some(ServiceKey {
-            host_id: HOST.to_string(),
-            port: port.into(),
-            proto: v1::Proto::Tcp.into(),
-        }),
-        class: v1::RemediationClass::Proxy.into(),
-        from: v1::State::from(from).into(),
-        to: v1::State::from(to).into(),
-        non_downgradable,
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run by proxy_migrates_a_service_and_back"]
 async fn in_a_namespace() {
@@ -420,7 +307,7 @@ async fn in_a_namespace() {
     (other.host_id, other.fqdn) = (Uuid::from_u128(2), "other.test".to_owned());
     let scope = verify(sign_hosts(&scope_key(), 1, vec![host.clone(), other]));
     let (scopes, receiver) = watch::channel(Some(scope.clone()));
-    let operator = Operator { ca: &ca, scope };
+    let operator = proxy_operator(&ca, scope);
     let agent = Agent::start(&ca, directory.path(), receiver.clone()).await;
 
     // Nothing to put in front of, nothing to show to clients, then everything in place.
@@ -514,7 +401,7 @@ async fn in_a_namespace() {
     );
 
     // Others cannot give orders, even with a certificate from the same CA.
-    let command = |port| command(port, ClassicalDeprecated, Discovered, false);
+    let command = |port| o.command(port, ClassicalDeprecated, Discovered, false);
     let agents = o.agents(&agent, "other.test");
     let denied = agents.execute("intruder", command(PORT)).await.unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied);
@@ -590,7 +477,7 @@ async fn in_a_network() {
     host.addresses = vec![[127, 0, 0, 1].into()];
     let scope = verify(sign_hosts(&scope_key(), 1, vec![host.clone()]));
     let (scopes, receiver) = watch::channel(Some(scope.clone()));
-    let o = &Operator { ca: &ca, scope };
+    let o = &proxy_operator(&ca, scope);
     let agent = Agent::start(&ca, directory.path(), receiver).await;
     let service = legacy_service(&identity).await;
     use NamedGroup::{X25519, X25519MLKEM768};
