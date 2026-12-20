@@ -1,6 +1,7 @@
-use axum::http::StatusCode;
+use axum::response::IntoResponse;
 
-// Provisional placeholder — SSE multiplexing will be implemented later.
-pub async fn event_stream() -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
+use crate::errors::ApiError;
+
+pub async fn event_stream() -> impl IntoResponse {
+    ApiError::not_implemented("the event stream is not implemented yet")
 }
