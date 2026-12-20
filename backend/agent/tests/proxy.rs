@@ -195,6 +195,16 @@ fn connect_from(namespace: &str, to: &str) -> TcpStream {
     TcpStream::from_std(stream).unwrap()
 }
 
+async fn until(mut done: impl FnMut() -> bool) {
+    let waiting = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+    waited.expect("it never happened");
+}
+
 fn sh(script: &str) {
     let status = Command::new("sh").args(["-ec", script]).status().unwrap();
     assert!(status.success(), "{script}");
@@ -559,10 +569,9 @@ async fn in_a_namespace() {
     host.services.clear();
     let newer = verify(sign_hosts(&scope_key(), 2, vec![host]));
     scopes.send_replace(Some(newer));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let file = directory.path().join("remediations.json");
+    until(|| std::fs::read_to_string(&file).unwrap() == "[]").await;
     assert_eq!(clients.see(classical()).await, seen(X25519, "legacy"));
-    let file = std::fs::read_to_string(directory.path().join("remediations.json"));
-    assert_eq!(file.unwrap(), "[]");
     drop(agent);
 }
 
@@ -604,7 +613,9 @@ async fn in_a_network() {
     sh("nft flush ruleset; ip rule del pref 2583; ip route flush table 2583");
     let newer = verify(sign_hosts(&scope_key(), 2, vec![host]));
     scopes.send_replace(Some(newer));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut list = Command::new("nft");
+    list.args(["list", "table", "inet", "sentinella_8443"]);
+    until(|| list.output().unwrap().status.success()).await;
     assert_eq!(clients.seen_from("outside", "192.0.2.1").await, outside);
 
     // With br_netfilter, the proxy cannot have what comes over a bridge. The service must not either.

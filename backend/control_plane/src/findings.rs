@@ -32,7 +32,8 @@ pub enum Discovery {
 }
 
 /// Where accepted discoveries go. Agents rescan, so the same ID arrives again and must update
-/// the stored row. An update must not replace a known `link_type` or library with an unknown one.
+/// the stored row. A service's link type, library and version are one observation: replace all
+/// three, or none if the new link type is unknown, as it is when only seen over the network.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Must return only once the discovery is safely stored: the agent then forgets it.
