@@ -1,8 +1,8 @@
-use axum::{http::StatusCode, response::IntoResponse, Json};
+use axum::{http::StatusCode, response::IntoResponse};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::errors::ApiError;
+use crate::errors::{ApiError, ApiJson};
 
 // --- Gateway-local types (no shared type; sent to Shrijib for sign-off) ---
 //
@@ -27,7 +27,7 @@ pub struct LoginRequest {
 
 /// `POST /api/auth/login` — issues a short-lived access token; sets the refresh token
 /// as an httpOnly cookie. Still 501: no credential store or signing key wired up yet.
-pub async fn login(Json(_body): Json<LoginRequest>) -> impl IntoResponse {
+pub async fn login(ApiJson(_body): ApiJson<LoginRequest>) -> impl IntoResponse {
     ApiError::not_implemented("login lands with Day 2 auth work")
 }
 

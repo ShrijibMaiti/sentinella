@@ -1,11 +1,11 @@
-use axum::{extract::Path, http::StatusCode, Json};
+use axum::{http::StatusCode, Json};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
 use sentinella_types::scope::DualSignature;
 
-use crate::errors::ApiError;
+use crate::errors::{ApiError, ApiPath};
 
 // --- Gateway-local types (no shared type yet; flagged to Shrijib) ---
 //
@@ -71,7 +71,10 @@ pub async fn get_ledger() -> Json<LedgerPage> {
             tree_size: 0,
             root_hash: String::new(),
             timestamp: Utc::now(),
-            signature: WireDualSignature { ed25519: String::new(), ml_dsa_65: String::new() },
+            signature: WireDualSignature {
+                ed25519: String::new(),
+                ml_dsa_65: String::new(),
+            },
         },
         next_cursor: None,
     })
@@ -81,7 +84,7 @@ pub async fn get_ledger() -> Json<LedgerPage> {
 /// client-side `verifyInclusion.js`. Still 501: don't ship a fixture proof here, since a
 /// fixture that doesn't actually verify against a real tree head would be worse than an
 /// honest 501 while the frontend is being built against this contract.
-pub async fn get_ledger_proof(Path(id): Path<Uuid>) -> (StatusCode, Json<ApiError>) {
+pub async fn get_ledger_proof(ApiPath(id): ApiPath<Uuid>) -> (StatusCode, Json<ApiError>) {
     let (status, body) = ApiError::not_implemented(format!(
         "inclusion proofs land on Day 6 (requested id: {id})"
     ));

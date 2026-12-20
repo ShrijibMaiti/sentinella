@@ -8,4 +8,3 @@ pub async fn export_cbom() -> Json<Value> {
         "components": []
     }))
 }
-

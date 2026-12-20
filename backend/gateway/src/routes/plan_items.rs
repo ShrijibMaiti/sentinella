@@ -4,8 +4,16 @@ use sentinella_types::remediation::PlanItem;
 
 use crate::fixtures;
 
-/// `GET /api/plan-items` — the frontend needs this; `PlanItem` already exists in
-/// shared/types (`remediation.rs`), so no new type was needed here.
-pub async fn get_plan_items() -> Json<Vec<PlanItem>> {
-    Json(fixtures::plan_items())
+#[derive(Debug, serde::Serialize)]
+pub struct PlanItemsResponse {
+    pub items: Vec<PlanItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// `GET /api/plan-items` — returns a paginated response.
+pub async fn get_plan_items() -> Json<PlanItemsResponse> {
+    Json(PlanItemsResponse {
+        items: fixtures::plan_items(),
+        next_cursor: None,
+    })
 }

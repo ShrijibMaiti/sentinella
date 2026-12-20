@@ -77,7 +77,11 @@ pub fn estate() -> Vec<EstateHost> {
     hosts()
         .into_iter()
         .map(|host| {
-            let services: Vec<Service> = svcs.iter().filter(|s| s.host_id == host.id).cloned().collect();
+            let services: Vec<Service> = svcs
+                .iter()
+                .filter(|s| s.host_id == host.id)
+                .cloned()
+                .collect();
             EstateHost {
                 host,
                 services,
@@ -93,7 +97,7 @@ pub fn graph_edges() -> Vec<GraphEdge> {
         from_service_id: Some(SVC_A_443),
         to_addr: "10.20.1.5:8443".into(),
         to_service_id: Some(SVC_B_8443),
-        group: Some("x25519".into()),
+        group: Some("X25519".into()),
         sigalg: Some("rsa_pkcs1_sha256".into()),
         last_seen: Utc::now() - Duration::minutes(2),
     }]
@@ -140,7 +144,7 @@ pub struct FindingDetail {
 pub fn finding_detail(id: Uuid) -> Option<FindingDetail> {
     findings().into_iter().find(|f| f.id == id).map(|finding| {
         let risk_rationale = finding.risk_level.map(|_| {
-            "RSA-2048 key exchange observed on an internet-facing listener; no PQC fallback negotiated.".into()
+            "ECDSA P-256 signature algorithm observed; no post-quantum signature fallback negotiated.".into()
         });
         FindingDetail { finding, risk_rationale }
     })
@@ -197,9 +201,10 @@ pub fn handshake_event() -> HandshakeEvent {
         service_id: SVC_A_443,
         at: Utc::now(),
         success: true,
-        group: Some("x25519_mlkem768".into()),
+        group: Some("X25519MLKEM768".into()),
         sigalg: Some("ecdsa_secp256r1_sha256".into()),
         latency_us: 4_200,
+        failure: None,
     }
 }
 
