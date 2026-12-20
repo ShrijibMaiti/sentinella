@@ -234,7 +234,7 @@ async fn in_a_machine() {
         })
         .into();
     let scope = verify(sign_hosts(&scope_key(), 1, vec![host]));
-    let (_scopes, receiver) = watch::channel(Some(scope.clone()));
+    let (scopes, receiver) = watch::channel(Some(scope.clone()));
     let operator = |port, class| Operator {
         ca: &ca,
         scope: scope.clone(),
@@ -308,6 +308,23 @@ async fn in_a_machine() {
         o.step(&agent, Hybrid, Discovered).await;
         assert_eq!(sh(service.pid), pid);
     }
+
+    // A new container takes the place of one that was migrated. No one gets to miss that.
+    let o = operator(8444, RemediationClass::Interposer);
+    o.step(&agent, Discovered, Staged).await;
+    o.step(&agent, Staged, Hybrid).await;
+    agent.reports(8444, None).await;
+    sh("docker rm --force web
+        docker run --detach --name web --publish 8444:8443 sentinella-testbed-nginx-rsa2048");
+    wait_for(8444);
+    assert_eq!(groups(8444), [X25519, X25519, X25519]);
+    scopes.send_modify(|_| {}); // has the agent look again
+    agent.reports(8444, Some("is not protected")).await;
+    o.step(&agent, Hybrid, Discovered).await;
+    o.step(&agent, Discovered, Staged).await;
+    o.step(&agent, Staged, Hybrid).await;
+    agent.reports(8444, None).await;
+    assert_eq!(groups(8444), [HYBRID, X25519, X25519]);
 
     // Something keeps the shim from being loaded. The service ends up as it was.
     sh("mkdir /etc/systemd/system/nginx.service.d
