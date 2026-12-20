@@ -5,10 +5,11 @@
 //! listening, so if the agent dies, clients reach the service directly again, unless the rules
 //! are strict.
 
-use std::io::{self, Write};
-use std::process::{Command, Stdio};
+use std::io;
 
 use tracing::debug;
+
+use crate::remediation::run;
 
 /// Set on the proxy's own connections to the service, which must not come back to the proxy.
 /// Both values stay clear of the mark bits Docker, Kubernetes and Tailscale use.
@@ -158,27 +159,4 @@ pub fn remove(port: u16) -> io::Result<()> {
 
 fn nft(rules: &str) -> io::Result<()> {
     run("nft", &["-f", "-"], rules)
-}
-
-fn run(program: &str, arguments: &[&str], input: &str) -> io::Result<()> {
-    let mut child = Command::new(program)
-        .args(arguments)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot run {program}: {e}")))?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    // If it stops reading early, its own message says why.
-    let _ = stdin.write_all(input.as_bytes());
-    drop(stdin);
-    let output = child.wait_with_output()?;
-    match output.status.success() {
-        true => Ok(()),
-        false => Err(io::Error::other(format!(
-            "{program} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))),
-    }
 }

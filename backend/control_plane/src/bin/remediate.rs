@@ -18,13 +18,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (dir, fqdn, port, from, to, non_downgradable) = match args[..] {
-        [dir, fqdn, port, from, to] => (dir, fqdn, port, from, to, false),
-        [dir, fqdn, port, from, to, "--non-downgradable"] => (dir, fqdn, port, from, to, true),
+    let known = ["--interposer", "--non-downgradable"];
+    let (dir, fqdn, port, from, to, options) = match &args[..] {
+        [dir, fqdn, port, from, to, options @ ..] if options.iter().all(|o| known.contains(o)) => {
+            (*dir, *fqdn, *port, *from, *to, options)
+        }
         _ => {
             return Err(
                 "usage: sentinella-remediate <config-dir> <host> <port> <from> <to> \
-                 [--non-downgradable]\n\
+                 [--interposer] [--non-downgradable]\n\
+                 uses the proxy unless told otherwise\n\
                  states: discovered, staged, hybrid, pqc_preferred, classical_deprecated"
                     .into(),
             )
@@ -44,10 +47,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             port: port.into(),
             proto: v1::Proto::Tcp.into(),
         }),
-        class: v1::RemediationClass::Proxy.into(),
+        class: match options.contains(&"--interposer") {
+            true => v1::RemediationClass::Interposer.into(),
+            false => v1::RemediationClass::Proxy.into(),
+        },
         from: v1::State::from(from).into(),
         to: v1::State::from(to).into(),
-        non_downgradable,
+        non_downgradable: options.contains(&"--non-downgradable"),
     };
     let actor = format!("cli:{}", std::env::var("USER").unwrap_or_default());
     let agents = Agents::new(
