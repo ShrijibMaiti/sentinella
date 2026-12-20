@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -13,6 +14,7 @@ use sentinella_agent::server;
 use sentinella_control_plane::{agents::Agents, authorizer::Authorizer};
 use sentinella_crypto::scope::VerifiedScope;
 use sentinella_crypto::signing::SigningKey;
+use sentinella_proto::v1::observation::Kind;
 use sentinella_proto::v1::{self, RemediationClass, RemediationCmd, RemediationResult, ServiceKey};
 use sentinella_types::remediation::State;
 use sentinella_types::scope::{ScopeEntry, ScopeManifest, ScopeService, SignedScope};
@@ -120,6 +122,7 @@ impl Identity {
 
 /// One run of the agent. Dropping it is a crash: nothing is cleaned up.
 pub struct Agent {
+    remediator: Arc<Remediator>,
     tasks: Vec<JoinHandle<()>>,
     port: u16,
 }
@@ -142,11 +145,43 @@ impl Agent {
             "control-plane.test".to_owned(),
             remediator.clone(),
         );
+        let running = remediator.clone();
         let tasks = vec![
-            tokio::spawn(async move { remediator.run().await.unwrap() }),
+            tokio::spawn(async move { running.run().await.unwrap() }),
             tokio::spawn(async move { serving.await.unwrap() }),
         ];
-        Self { tasks, port }
+        Self {
+            remediator,
+            tasks,
+            port,
+        }
+    }
+
+    /// Waits until it reports a problem with the service on `port` that contains `expected`, or
+    /// none at all.
+    pub async fn reports(&self, port: u16, expected: Option<&str>) {
+        let mut reports = self.remediator.reports();
+        let matches = |report: &Vec<v1::Observation>| {
+            report.iter().any(|observation| {
+                let Some(Kind::Protection(found)) = &observation.kind else {
+                    return false;
+                };
+                let same_port = found.service.as_ref().unwrap().port == u32::from(port);
+                same_port
+                    && match (&found.problem, expected) {
+                        (Some(problem), Some(expected)) => problem.contains(expected),
+                        (problem, expected) => problem.is_none() && expected.is_none(),
+                    }
+            })
+        };
+        let waiting = tokio::time::timeout(Duration::from_secs(20), reports.wait_for(matches));
+        let found = waiting.await.map(|found| found.is_ok());
+        assert_eq!(
+            found,
+            Ok(true),
+            "{expected:?}: {:?}",
+            self.remediator.reports()
+        );
     }
 }
 

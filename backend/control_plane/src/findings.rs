@@ -8,10 +8,11 @@ use sentinella_proto::v1::observation::Kind;
 use sentinella_proto::v1::{Observation, ServiceKey};
 use sentinella_types::finding::{Finding, HowFound};
 use sentinella_types::id::{finding_id, service_id};
+use sentinella_types::remediation::Protection;
 use sentinella_types::scope::{ScopeEntry, ScopeManifest};
 use sentinella_types::service::{GraphEdge, LinkType, Proto, Service};
 use tonic::async_trait;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::authorizer::Authorizer;
@@ -21,6 +22,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// Linux's limit for a path.
 const MAX_LOCATION: usize = 4096;
 pub(crate) const MAX_NAME: usize = 128;
+const MAX_PROBLEM: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discovery {
@@ -29,6 +31,8 @@ pub enum Discovery {
     /// Has no ID: the same host, service and address again is an update, which must not replace a
     /// known `group` or `sigalg` with an unknown one.
     Connection(GraphEdge),
+    /// Replaces the one before for the same service.
+    Protection(Protection),
 }
 
 /// Where accepted discoveries go. Agents rescan, so the same ID arrives again and must update
@@ -47,7 +51,10 @@ pub struct LogStore;
 #[async_trait]
 impl Store for LogStore {
     async fn record(&self, discovery: Discovery) -> Result<(), Error> {
-        info!(?discovery, "discovered");
+        match discovery {
+            Discovery::Protection(p) if p.problem.is_some() => warn!(?p, "protection lost"),
+            discovery => info!(?discovery, "discovered"),
+        }
         Ok(())
     }
 }
@@ -173,6 +180,23 @@ pub(crate) fn check(
                 sigalg: observed.sigalg,
                 // An agent's clock may run ahead, which would make the edge look alive for longer.
                 last_seen: seen_at.ok_or("no such time")?.min(Utc::now()),
+            }))
+        }
+        Kind::Protection(observed) => {
+            let state = observed.state().try_into()?;
+            let (host_id, port, proto) = authorize(observed.service.ok_or("no service key")?)?;
+            if host_id != agent.host_id {
+                return Err("only a host's own agent looks after its services".into());
+            }
+            // Cut short rather than refused, because someone has to hear about it.
+            let problem = observed.problem;
+            let problem = problem.map(|text| text.chars().take(MAX_PROBLEM).collect());
+            Ok(Discovery::Protection(Protection {
+                service_id: service_id(host_id, port, proto),
+                remediation_id: observed.remediation_id.parse()?,
+                state,
+                problem,
+                checked_at: Utc::now(),
             }))
         }
     }

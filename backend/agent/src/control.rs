@@ -5,8 +5,10 @@ use std::time::Duration;
 use sentinella_crypto::install_pqc_only;
 use sentinella_proto::v1::control_plane_client::ControlPlaneClient;
 use sentinella_proto::v1::{Ack, Observation, ScopeRequest};
+use tokio::sync::watch;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Error, Identity};
 use tonic::Status;
+use tracing::warn;
 
 use crate::scope::ScopeStore;
 
@@ -54,4 +56,21 @@ pub async fn push_findings(
         total.rejected += ack.rejected;
     }
     Ok(total)
+}
+
+/// Passes on what the remediator finds about the services it looks after. A report that fails is not
+/// repeated, because the next one is at most a minute away and knows better.
+pub async fn report_protection(
+    mut client: ControlPlaneClient<Channel>,
+    mut reports: watch::Receiver<Vec<Observation>>,
+) {
+    loop {
+        let report = reports.borrow_and_update().clone();
+        if let Err(error) = push_findings(&mut client, &report).await {
+            warn!(?error, "cannot report whether services are protected");
+        }
+        if reports.changed().await.is_err() {
+            return;
+        }
+    }
 }
