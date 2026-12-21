@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use prost::Message;
 use sentinella_crypto::scope::{ScopeError, VerifiedScope};
@@ -88,12 +88,17 @@ impl ScopeStore {
         Ok(true)
     }
 
-    /// Write then rename, so a crash leaves either the old scope or the new one.
     fn store(&self, scope: &VerifiedScope) -> io::Result<()> {
-        let temporary = self.path.with_extension("tmp");
-        let mut file = File::create(&temporary)?;
-        file.write_all(&v1::SignedScope::from(scope.signed().clone()).encode_to_vec())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &self.path)
+        let signed = v1::SignedScope::from(scope.signed().clone());
+        replace_file(&self.path, &signed.encode_to_vec())
     }
+}
+
+/// Write then rename, so a crash leaves either the old content or the new one.
+pub(crate) fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let mut file = File::create(&temporary)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)
 }
