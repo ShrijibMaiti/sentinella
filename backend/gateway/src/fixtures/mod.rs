@@ -165,14 +165,44 @@ pub fn remediation_by_id(id: Uuid) -> Option<Remediation> {
     remediations().into_iter().find(|r| r.id == id)
 }
 
-/// Returns the remediation as it would look *after* the transition, without mutating
-/// any store — real persistence lands when this route is wired to Mainak's orchestrator.
+/// Returns the remediation after a valid transition.
+/// This fixture does not persist changes between requests.
 pub fn advance_remediation(id: Uuid, to: State) -> Option<Remediation> {
-    remediation_by_id(id).map(|mut r| {
+    remediation_by_id(id).and_then(|mut r| {
+        let current_index = State::ALL.iter().position(|state| *state == r.state)?;
+        let target_index = State::ALL.iter().position(|state| *state == to)?;
+
+        // Allow an unchanged state or one adjacent transition.
+        if current_index != target_index && current_index.abs_diff(target_index) != 1 {
+            return None;
+        }
+
         r.state = to;
         r.updated_at = Utc::now();
-        r
+        Some(r)
     })
+}
+
+/// Moves the remediation one step forward in its lifecycle.
+pub fn promote_remediation(id: Uuid) -> Option<Remediation> {
+    let remediation = remediation_by_id(id)?;
+    let current_index = State::ALL
+        .iter()
+        .position(|state| *state == remediation.state)?;
+    let next_state = *State::ALL.get(current_index.checked_add(1)?)?;
+
+    advance_remediation(id, next_state)
+}
+
+/// Moves the remediation one step backward in its lifecycle.
+pub fn rollback_remediation(id: Uuid) -> Option<Remediation> {
+    let remediation = remediation_by_id(id)?;
+    let current_index = State::ALL
+        .iter()
+        .position(|state| *state == remediation.state)?;
+    let previous_state = *State::ALL.get(current_index.checked_sub(1)?)?;
+
+    advance_remediation(id, previous_state)
 }
 
 pub fn plan_items() -> Vec<PlanItem> {
