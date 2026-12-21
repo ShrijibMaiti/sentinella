@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO graph_edges (from_host_id, from_service_id, to_addr, to_service_id, kx_group, sigalg, last_seen)\n            VALUES ($1, $2, $3, $4, $5, $6, $7)\n            ON CONFLICT (from_host_id, from_service_id, to_addr)\n            DO UPDATE SET\n                to_service_id = EXCLUDED.to_service_id,\n                kx_group = COALESCE(EXCLUDED.kx_group, graph_edges.kx_group),\n                sigalg = COALESCE(EXCLUDED.sigalg, graph_edges.sigalg),\n                last_seen = GREATEST(EXCLUDED.last_seen, graph_edges.last_seen)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "edd647821c77f19d7259f8c37c107b86ed09d574cbed022dbfe694558f14766c"
+}
