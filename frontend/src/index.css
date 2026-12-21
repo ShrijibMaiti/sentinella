@@ -1,0 +1,82 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-ground: #0a0a0a;
+  --color-panel: #121212;
+  --color-raised: #1a1a1a;
+  --color-well: #1f1f1f;
+  --color-line: #262626;
+  --color-edge: #525252;
+  --color-dot: #292929;
+  --color-ink: #e6e6e6;
+  --color-muted: #a3a3a3;
+  --color-faint: #8a8a8a;
+  --color-primary: #fafafa;
+  --color-primary-ink: #0a0a0a;
+  --color-classical: #e68a33;
+  --color-hybrid: #6b93f0;
+  --color-pqc: #2eb88a;
+  --color-refused: #fb7185;
+
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    background: var(--color-ground);
+    color: var(--color-ink);
+    color-scheme: dark;
+    scrollbar-color: var(--color-line) var(--color-ground);
+    -webkit-font-smoothing: antialiased;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--color-primary) 22%, transparent);
+    color: var(--color-ink);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+  a {
+    text-underline-offset: 3px;
+  }
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+  section[id] {
+    scroll-margin-top: 4.5rem;
+  }
+}
+
+@utility canvas-dots {
+  background-color: var(--color-ground);
+  background-image: radial-gradient(var(--color-dot) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+@keyframes row-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@keyframes edge-flow {
+  to {
+    stroke-dashoffset: -16;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .row-in {
+    animation: row-in 420ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .edge-flow {
+    animation: edge-flow 1.4s linear infinite;
+  }
+}
