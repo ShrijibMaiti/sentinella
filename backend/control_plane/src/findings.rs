@@ -8,10 +8,11 @@ use sentinella_proto::v1::observation::Kind;
 use sentinella_proto::v1::{Observation, ServiceKey};
 use sentinella_types::finding::{Finding, HowFound};
 use sentinella_types::id::{finding_id, service_id};
+use sentinella_types::remediation::Protection;
 use sentinella_types::scope::{ScopeEntry, ScopeManifest};
 use sentinella_types::service::{GraphEdge, LinkType, Proto, Service};
 use tonic::async_trait;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::authorizer::Authorizer;
@@ -20,7 +21,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Linux's limit for a path.
 const MAX_LOCATION: usize = 4096;
-const MAX_NAME: usize = 128;
+pub(crate) const MAX_NAME: usize = 128;
+const MAX_PROBLEM: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discovery {
@@ -29,10 +31,13 @@ pub enum Discovery {
     /// Has no ID: the same host, service and address again is an update, which must not replace a
     /// known `group` or `sigalg` with an unknown one.
     Connection(GraphEdge),
+    /// Replaces the one before for the same service.
+    Protection(Protection),
 }
 
 /// Where accepted discoveries go. Agents rescan, so the same ID arrives again and must update
-/// the stored row. An update must not replace a known `link_type` or library with an unknown one.
+/// the stored row. A service's link type, library and version are one observation: replace all
+/// three, or none if the new link type is unknown, as it is when only seen over the network.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Must return only once the discovery is safely stored: the agent then forgets it.
@@ -46,7 +51,10 @@ pub struct LogStore;
 #[async_trait]
 impl Store for LogStore {
     async fn record(&self, discovery: Discovery) -> Result<(), Error> {
-        info!(?discovery, "discovered");
+        match discovery {
+            Discovery::Protection(p) if p.problem.is_some() => warn!(?p, "protection lost"),
+            discovery => info!(?discovery, "discovered"),
+        }
         Ok(())
     }
 }
@@ -174,6 +182,23 @@ pub(crate) fn check(
                 last_seen: seen_at.ok_or("no such time")?.min(Utc::now()),
             }))
         }
+        Kind::Protection(observed) => {
+            let state = observed.state().try_into()?;
+            let (host_id, port, proto) = authorize(observed.service.ok_or("no service key")?)?;
+            if host_id != agent.host_id {
+                return Err("only a host's own agent looks after its services".into());
+            }
+            // Cut short rather than refused, because someone has to hear about it.
+            let problem = observed.problem;
+            let problem = problem.map(|text| text.chars().take(MAX_PROBLEM).collect());
+            Ok(Discovery::Protection(Protection {
+                service_id: service_id(host_id, port, proto),
+                remediation_id: observed.remediation_id.parse()?,
+                state,
+                problem,
+                checked_at: Utc::now(),
+            }))
+        }
     }
 }
 
@@ -191,7 +216,7 @@ fn service_at(scope: &ScopeManifest, agent: &ScopeEntry, to: SocketAddr) -> Opti
     Some(service_id(host.host_id, service.port, service.proto))
 }
 
-fn check_length(value: &Option<String>, limit: usize) -> Result<(), Error> {
+pub(crate) fn check_length(value: &Option<String>, limit: usize) -> Result<(), Error> {
     match value {
         Some(value) if value.is_empty() || value.len() > limit => {
             Err("a text field is empty or too long".into())

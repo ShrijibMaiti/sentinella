@@ -1,6 +1,7 @@
 //! Postgres implementation of [`crate::findings::Store`].
 
 use sentinella_types::finding::Finding;
+use sentinella_types::remediation::Protection;
 use sentinella_types::service::{GraphEdge, Service};
 use sqlx::PgPool;
 use tonic::async_trait;
@@ -26,6 +27,7 @@ impl Store for PgStore {
             Discovery::Service(service) => self.record_service(service).await,
             Discovery::Finding(finding) => self.record_finding(finding).await,
             Discovery::Connection(edge) => self.record_connection(edge).await,
+            Discovery::Protection(protection) => self.record_protection(protection).await,
         }
     }
 }
@@ -103,6 +105,31 @@ impl PgStore {
             e.group,
             e.sigalg,
             e.last_seen,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// One row per service, fully replaced each time: unlike the other
+    /// Discovery variants, a Protection report is not merged with the
+    /// previous one, it supersedes it entirely.
+    async fn record_protection(&self, p: Protection) -> Result<(), Error> {
+        sqlx::query!(
+            r#"
+            INSERT INTO protection (service_id, remediation_id, state, problem, checked_at)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (service_id) DO UPDATE SET
+                remediation_id = EXCLUDED.remediation_id,
+                state = EXCLUDED.state,
+                problem = EXCLUDED.problem,
+                checked_at = EXCLUDED.checked_at
+            "#,
+            p.service_id,
+            p.remediation_id,
+            p.state.as_str(),
+            p.problem,
+            p.checked_at,
         )
         .execute(&self.pool)
         .await?;

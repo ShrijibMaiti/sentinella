@@ -1,13 +1,12 @@
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
-use prost::Message;
-use sentinella_control_plane::{authorizer::Authorizer, findings::LogStore, grpc};
-use sentinella_crypto::{scope::VerifiedScope, signing::PublicKey};
-use sentinella_proto::v1;
+use sentinella_control_plane::{
+    agents::Agents, authorizer::Authorizer, config::Config, findings::LogStore, grpc,
+};
 use tokio::net::TcpListener;
-use tonic::transport::{Certificate, Identity};
+use tokio::sync::broadcast;
 use tracing::info;
 
 #[tokio::main]
@@ -21,31 +20,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .into(),
         );
     };
-    let dir = PathBuf::from(dir);
-    let read = |name: &str| {
-        let path = dir.join(name);
-        std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
-    };
-
-    let key = PublicKey::from_bytes(read("scope.pub")?).map_err(|_| "scope.pub is not valid")?;
-    let signed = v1::SignedScope::decode(read("scope.signed")?.as_slice())?;
-    let scope = VerifiedScope::verify(signed.into(), &key)?;
-    let ca = Certificate::from_pem(read("ca.pem")?);
-    let identity = Identity::from_pem(read("cert.pem")?, read("key.pem")?);
-
+    let Config {
+        scope,
+        ca,
+        identity,
+    } = Config::load(Path::new(dir))?;
     let listener = TcpListener::bind(listen).await?;
     let manifest = scope.manifest();
     info!(
         addr = %listener.local_addr()?, scope_version = manifest.version,
         hosts = manifest.hosts.len(), expires_at = %manifest.expires_at, "control plane ready"
     );
-    grpc::serve(
-        listener,
-        ca,
-        identity,
-        Arc::new(Authorizer::new(scope)),
-        Arc::new(LogStore),
-    )
-    .await?;
+    let authorizer = Arc::new(Authorizer::new(scope));
+    let agents = Agents::new(authorizer.clone(), ca.clone(), identity.clone());
+    // Whatever needs every handshake, such as the live stream and the health monitor, subscribes here.
+    let handshakes = broadcast::Sender::new(4096);
+    tokio::spawn(Arc::new(agents).watch(handshakes));
+    grpc::serve(listener, ca, identity, authorizer, Arc::new(LogStore)).await?;
     Ok(())
 }
