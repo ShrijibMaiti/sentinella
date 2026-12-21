@@ -22,13 +22,14 @@ use sentinella_agent::discovery::active_probe::Target;
 use sentinella_crypto::hybrid_provider;
 use sentinella_crypto::scope::VerifiedScope;
 use sentinella_proto::v1::RemediationClass;
-use sentinella_types::event::HandshakeFailure;
+use sentinella_types::event::{HandshakeEvent, HandshakeFailure};
 use sentinella_types::finding::{Primitive, Usage};
 use sentinella_types::id::service_id;
 use sentinella_types::remediation::State::*;
 use sentinella_types::service::Proto;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast::{self, Receiver};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
@@ -421,12 +422,19 @@ async fn in_a_namespace() {
     let denied = agents.execute("operator", command(22)).await.unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied);
 
+    // The control plane watches too. That "other" has no agent does not keep it from this one.
+    let handshakes = broadcast::Sender::new(4096);
+    let mut watched = handshakes.subscribe();
+    tokio::spawn(Arc::new(agents).watch(handshakes));
+    hears_of_a_handshake(&mut watched, &clients).await;
+
     // It crashes again. No one gets a downgrade out of that, and a restart repairs it.
+    let port = agent.port;
     drop((agent, events));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(clients.see(hybrid_provider()).await, None);
     std::fs::rename(&certificates, &away).unwrap();
-    let agent = Agent::start(&ca, directory.path(), receiver).await;
+    let agent = Agent::start_on(port, &ca, directory.path(), receiver).await;
     agent.reports(PORT, Some("all clients are refused")).await;
     assert_eq!(clients.see(hybrid_provider()).await, None);
     assert_eq!(clients.see(classical()).await, None);
@@ -436,6 +444,8 @@ async fn in_a_namespace() {
         .await;
     assert_eq!(clients.see(hybrid_provider()).await, hybrid);
     assert_eq!(clients.see(classical()).await, None);
+    watched = watched.resubscribe(); // only what comes from the new run
+    hears_of_a_handshake(&mut watched, &clients).await;
 
     // An impostor on the service's port is not vouched for.
     service.abort();
@@ -591,6 +601,23 @@ async fn in_a_network() {
     for host in ["172.31.0.1", "192.0.2.1"] {
         assert_eq!(clients.seen_from("neighbour", host).await, bridge);
     }
+}
+
+/// Connects until the control plane hears of it, which it only does once it watches.
+async fn hears_of_a_handshake(watched: &mut Receiver<HandshakeEvent>, clients: &Clients) {
+    let heard = async {
+        loop {
+            assert!(clients.see(hybrid_provider()).await.is_some());
+            let next = tokio::time::timeout(Duration::from_millis(200), watched.recv());
+            if let Ok(event) = next.await {
+                break event.unwrap();
+            }
+        }
+    };
+    let event = tokio::time::timeout(Duration::from_secs(20), heard).await;
+    let event = event.expect("the control plane hears nothing");
+    assert_eq!(event.service_id, service_id(HOST, PORT, Proto::Tcp));
+    assert_eq!(event.group.as_deref(), Some("X25519MLKEM768"));
 }
 
 /// Without ML-DSA, like any client today.

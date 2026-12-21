@@ -20,8 +20,8 @@ use sentinella_types::remediation::State;
 use sentinella_types::scope::{ScopeEntry, ScopeManifest, ScopeService, SignedScope};
 use sentinella_types::service::Proto;
 use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tonic::transport::{self, Certificate};
 use uuid::Uuid;
 
@@ -120,11 +120,11 @@ impl Identity {
     }
 }
 
-/// One run of the agent. Dropping it is a crash: nothing is cleaned up.
+/// One run of the agent. Dropping it is a crash: nothing is cleaned up, and its connections break off.
 pub struct Agent {
     remediator: Arc<Remediator>,
-    tasks: Vec<JoinHandle<()>>,
-    port: u16,
+    runtime: Option<Runtime>,
+    pub port: u16,
 }
 
 impl Agent {
@@ -133,10 +133,22 @@ impl Agent {
         directory: &Path,
         scope: watch::Receiver<Option<VerifiedScope>>,
     ) -> Self {
+        Self::start_on(0, ca, directory, scope).await
+    }
+
+    /// Where the control plane knows it from its last run.
+    pub async fn start_on(
+        port: u16,
+        ca: &Ca,
+        directory: &Path,
+        scope: watch::Receiver<Option<VerifiedScope>>,
+    ) -> Self {
         let (identity, certificate) = ca.issue_with_der("agent.test");
         let remediator = Remediator::new(directory.to_owned(), certificate, scope);
         let remediator = Arc::new(remediator);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.spawn(TcpListener::bind(("127.0.0.1", port)));
+        let listener = listener.await.unwrap().unwrap();
         let port = listener.local_addr().unwrap().port();
         let serving = server::serve(
             listener,
@@ -146,13 +158,11 @@ impl Agent {
             remediator.clone(),
         );
         let running = remediator.clone();
-        let tasks = vec![
-            tokio::spawn(async move { running.run().await.unwrap() }),
-            tokio::spawn(async move { serving.await.unwrap() }),
-        ];
+        runtime.spawn(async move { running.run().await.unwrap() });
+        runtime.spawn(async move { serving.await.unwrap() });
         Self {
             remediator,
-            tasks,
+            runtime: Some(runtime),
             port,
         }
     }
@@ -187,7 +197,7 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        self.tasks.iter().for_each(JoinHandle::abort);
+        self.runtime.take().unwrap().shutdown_background();
     }
 }
 
