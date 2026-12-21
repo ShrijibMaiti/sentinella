@@ -159,6 +159,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires a live Postgres server; not available in CI"]
     async fn edge_without_service_upserts_to_one_row(pool: PgPool) {
         let store = PgStore::new(pool.clone());
         let host_id = Uuid::new_v4();
@@ -205,6 +206,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires a live Postgres server; not available in CI"]
     async fn dynamic_openssl_then_probe_then_static(pool: PgPool) {
         let store = PgStore::new(pool.clone());
         let host_id = Uuid::new_v4();

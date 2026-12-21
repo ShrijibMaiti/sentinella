@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT link_type, tls_library, tls_library_version FROM services WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "link_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "link_type"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tls_library",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "tls_library"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tls_library_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "tls_library_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "1e451480f3d08ffefe6c4057fd90d19b128462c2c46e6d3ec749ab7083bcfdc7"
+}
