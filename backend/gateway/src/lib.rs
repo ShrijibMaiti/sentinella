@@ -22,12 +22,16 @@ pub mod errors;
 pub mod fixtures;
 pub mod sse;
 
+use std::sync::Arc;
+
 use axum::{
     http::StatusCode,
     routing::{get, post},
-    Router,
+    Extension, Router,
 };
 
+use crate::auth::revocation::RevocationStore;
+use crate::auth::service::TokenService;
 use sentinella_types::event::HandshakeEvent;
 use tokio::sync::broadcast;
 
@@ -35,7 +39,11 @@ use tokio::sync::broadcast;
 /// events — created and owned by whoever embeds this router (the control plane, in
 /// production; a throwaway channel that nothing publishes to, for standalone dev use).
 /// Each `/api/stream` client subscribes to it independently via `.subscribe()`.
-pub fn router(handshakes: broadcast::Sender<HandshakeEvent>) -> Router {
+pub fn router(
+    handshakes: broadcast::Sender<HandshakeEvent>,
+    token_service: Arc<TokenService>,
+    revocation_store: Arc<dyn RevocationStore>,
+) -> Router {
     Router::new()
         // Estate
         .route("/api/estate", get(routes::estate::get_estate))
@@ -88,6 +96,8 @@ pub fn router(handshakes: broadcast::Sender<HandshakeEvent>) -> Router {
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(handshakes)
+        .layer(Extension(token_service))
+        .layer(Extension(revocation_store))
 }
 
 async fn fallback() -> impl axum::response::IntoResponse {
@@ -105,6 +115,8 @@ async fn method_not_allowed() -> impl axum::response::IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::router;
+    use crate::auth::revocation::{InMemoryRevocationStore, RevocationStore};
+    use crate::auth::service::TokenService;
     use crate::sse;
     use axum::{
         body::Body,
@@ -112,7 +124,16 @@ mod tests {
         response::IntoResponse,
     };
     use http_body_util::BodyExt;
+    use std::sync::Arc;
     use tower::ServiceExt;
+
+    fn test_token_service() -> Arc<TokenService> {
+        Arc::new(TokenService::from_bytes(&[0x42; 32]).unwrap())
+    }
+
+    fn test_revocation_store() -> Arc<dyn RevocationStore> {
+        Arc::new(InMemoryRevocationStore::new())
+    }
 
     async fn request(method: Method, uri: &str, body: &str) -> (StatusCode, String) {
         let (_tx, response) = request_with_sender(method, uri, body).await;
@@ -126,7 +147,7 @@ mod tests {
     ) -> (sse::HandshakePublisher, (StatusCode, String)) {
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
 
-        let response = router(tx.clone())
+        let response = router(tx.clone(), test_token_service(), test_revocation_store())
             .oneshot(
                 Request::builder()
                     .method(method)
@@ -266,11 +287,9 @@ mod tests {
                 // `.collect()` on the body) would hang forever here. Just check the status
                 // without consuming the body.
                 //
-                // TODO: once PASETO verification (Day 2) is real, this should send a valid
-                // token and expect 200, not 501 — right now every token, real-shaped or
-                // not, hits the "not implemented" branch in auth/token.rs.
+                // PASETO verification is active. A placeholder bearer token must be rejected.
                 let (tx, _rx) = tokio::sync::broadcast::channel(1);
-                let response = router(tx)
+                let response = router(tx, test_token_service(), test_revocation_store())
                     .oneshot(
                         Request::builder()
                             .method(method.clone())
@@ -283,7 +302,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     response.status(),
-                    StatusCode::NOT_IMPLEMENTED,
+                    StatusCode::UNAUTHORIZED,
                     "{method} {uri}"
                 );
                 continue;
@@ -338,14 +357,10 @@ mod tests {
 
     #[tokio::test]
     async fn stream_requires_authentication() {
-        // TODO: once PASETO verification (Day 2) is real, restore a version of this test
-        // that sends a *valid* token, publishes a fixture event through `tx`, and asserts
-        // the event actually arrives over SSE (status 200, correct event name and payload).
-        // Right now no token can be verified yet, so the strongest honest claim is: the
-        // route is gated at all, and an unauthenticated request never reaches the stream.
+        // An unauthenticated request must never reach the stream.
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
 
-        let response = router(tx)
+        let response = router(tx, test_token_service(), test_revocation_store())
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -360,10 +375,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_accepts_valid_token() {
+        use crate::auth::roles::Role;
+
+        let service = test_token_service();
+        let (token, _expires_at) = service.issue("test-user", &Role::Viewer).unwrap();
+
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(tx, service, test_revocation_store())
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/stream")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        // Do not consume the SSE body: the stream is designed to remain open.
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_a_revoked_token() {
+        use crate::auth::roles::Role;
+
+        let service = test_token_service();
+        let store = test_revocation_store();
+
+        let (token, _) = service.issue("test-user", &Role::Viewer).unwrap();
+        let jti = service.verify(&token).unwrap().jti;
+        store.revoke(&jti);
+
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(tx, service, store)
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/stream")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(value["error"]["code"], "token_revoked");
+    }
+
+    #[tokio::test]
     async fn stream_closes_when_the_token_is_already_expired() {
-        // We can't yet get a real 200 from `/api/stream` (PASETO verification isn't built),
-        // so this exercises `sse::event_stream` directly, bypassing the axum extractor, to
-        // prove the stream-closing behavior itself is correct ahead of that integration.
+        // Exercise stream expiry behavior directly with already-expired claims.
         use crate::auth::roles::Role;
         use crate::auth::token::AuthClaims;
         use crate::sse::event_stream;
@@ -375,6 +447,7 @@ mod tests {
         let already_expired = AuthClaims {
             sub: "test-user".to_string(),
             role: Role::Viewer,
+            jti: "test-token".to_string(),
             exp: 0, // Unix epoch: unambiguously in the past.
         };
 
