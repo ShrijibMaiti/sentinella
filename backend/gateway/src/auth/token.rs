@@ -13,6 +13,10 @@ use crate::errors::ApiError;
 pub struct AuthClaims {
     pub sub: String,
     pub role: Role,
+    /// Unix timestamp (seconds) the access token expires at — the `exp` PASETO claim.
+    /// `/api/stream` uses this to close the connection when the token's 5-minute
+    /// lifetime runs out, forcing the client to reconnect with a fresh token.
+    pub exp: i64,
 }
 
 /// Extracts and verifies the bearer token on any route that needs `AuthClaims`.
@@ -35,9 +39,9 @@ where
                 "missing_token",
                 "Authorization: Bearer <token> header is required",
             )),
-            // TODO(Day 2): real verification — short-lived JWT (or PASETO), signature check,
-            // expiry check. Until then every *present* token is rejected explicitly rather
-            // than accepted, so nothing downstream can be driven by a fake identity.
+            // TODO(Day 2): verify the PASETO v4.local signature and claims, including expiry.
+            // Until verification is implemented, reject every present token rather than
+            // accepting an unverified identity.
             Some(_bearer) => Err(ApiError::new(
                 StatusCode::NOT_IMPLEMENTED,
                 "auth_not_implemented",
@@ -45,8 +49,4 @@ where
             )),
         }
     }
-}
-
-pub async fn validate_access_token() -> StatusCode {
-    StatusCode::UNAUTHORIZED
 }
