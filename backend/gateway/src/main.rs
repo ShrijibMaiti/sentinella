@@ -3,8 +3,11 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
+use gateway::auth::credentials::{CredentialStore, StaticCredentialStore};
+use gateway::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
 use gateway::auth::revocation::{InMemoryRevocationStore, RevocationStore};
 use gateway::auth::service::TokenService;
+use gateway::AllowedOrigin;
 
 #[tokio::main]
 async fn main() {
@@ -39,10 +42,28 @@ async fn main() {
     }
 
     let revocation_store: Arc<dyn RevocationStore> = Arc::new(InMemoryRevocationStore::new());
+    let refresh_token_store: Arc<dyn RefreshTokenStore> =
+        Arc::new(InMemoryRefreshTokenStore::new());
+
+    // No separate frontend exists in this repo yet; default to the gateway's own
+    // address (same-origin) until a real frontend origin is configured here.
+    let allowed_origin = AllowedOrigin(
+        std::env::var("GATEWAY_ALLOWED_ORIGIN")
+            .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string()),
+    );
+
+    let credential_store: Arc<dyn CredentialStore> = Arc::new(StaticCredentialStore::new());
 
     axum::serve(
         listener,
-        gateway::router(handshakes, token_service, revocation_store),
+        gateway::router(
+            handshakes,
+            token_service,
+            revocation_store,
+            refresh_token_store,
+            allowed_origin,
+            credential_store,
+        ),
     )
     .await
     .expect("Server failed");

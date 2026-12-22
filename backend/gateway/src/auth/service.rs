@@ -31,6 +31,9 @@ pub struct VerifiedClaims {
     pub role: Role,
     pub exp: i64,
     pub jti: String,
+    /// Present only on refresh tokens: the stable id of the rotation chain this
+    /// token belongs to. `None` for access tokens, which have no lineage.
+    pub family_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,6 +43,8 @@ struct TokenPayload {
     kind: String,
     exp: i64,
     jti: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    family_id: Option<String>,
 }
 
 /// Owns the gateway's PASETO v4.local encryption key.
@@ -65,19 +70,48 @@ impl TokenService {
     /// Issues a five-minute PASETO v4.local access token.
     pub fn issue(&self, sub: &str, role: &Role) -> Result<(String, i64), TokenError> {
         let (token, exp, _jti) =
-            self.issue_token(sub, role, "access", ACCESS_TOKEN_LIFETIME_SECONDS)?;
+            self.issue_token(sub, role, "access", ACCESS_TOKEN_LIFETIME_SECONDS, None)?;
         Ok((token, exp))
     }
 
-    /// Issues a seven-day PASETO v4.local refresh token. Returns the token, its
-    /// expiry, and its `jti` so the caller can track it for revocation on logout
-    /// or rotation.
+    /// Issues a seven-day PASETO v4.local refresh token, starting a brand new
+    /// rotation family. Returns the token, its expiry, its `jti`, and the new
+    /// `family_id` so the caller can track this chain for rotation/reuse
+    /// detection. Use this only at login; use `issue_refresh_with_family` when
+    /// rotating an existing refresh token so the family id carries forward.
     pub fn issue_refresh(
         &self,
         sub: &str,
         role: &Role,
+    ) -> Result<(String, i64, String, String), TokenError> {
+        let family_id = Uuid::new_v4().to_string();
+        let (token, exp, jti) = self.issue_token(
+            sub,
+            role,
+            "refresh",
+            REFRESH_TOKEN_LIFETIME_SECONDS,
+            Some(family_id.clone()),
+        )?;
+        Ok((token, exp, jti, family_id))
+    }
+
+    /// Issues a seven-day PASETO v4.local refresh token as the next member of an
+    /// existing rotation family. Used when rotating a refresh token: the new
+    /// token's `family_id` matches the one being rotated away, so reuse of the
+    /// old token can be recognized as belonging to the same chain.
+    pub fn issue_refresh_with_family(
+        &self,
+        sub: &str,
+        role: &Role,
+        family_id: &str,
     ) -> Result<(String, i64, String), TokenError> {
-        self.issue_token(sub, role, "refresh", REFRESH_TOKEN_LIFETIME_SECONDS)
+        self.issue_token(
+            sub,
+            role,
+            "refresh",
+            REFRESH_TOKEN_LIFETIME_SECONDS,
+            Some(family_id.to_owned()),
+        )
     }
 
     fn issue_token(
@@ -86,6 +120,7 @@ impl TokenService {
         role: &Role,
         kind: &str,
         lifetime_seconds: i64,
+        family_id: Option<String>,
     ) -> Result<(String, i64, String), TokenError> {
         if sub.trim().is_empty() {
             return Err(TokenError::InvalidSubject);
@@ -104,6 +139,7 @@ impl TokenService {
             kind: kind.to_owned(),
             exp,
             jti: jti.clone(),
+            family_id,
         };
 
         let json = serde_json::to_string(&payload).map_err(|_| TokenError::InvalidClaims)?;
@@ -154,6 +190,7 @@ impl TokenService {
             role,
             exp: payload.exp,
             jti: payload.jti,
+            family_id: payload.family_id,
         })
     }
 }
@@ -239,13 +276,14 @@ mod tests {
     #[test]
     fn issues_and_verifies_refresh_token() {
         let service = service();
-        let (token, exp, jti) = service
+        let (token, exp, jti, family_id) = service
             .issue_refresh("operator-123", &Role::Operator)
             .unwrap();
 
         assert!(token.starts_with("v4.local."));
         assert!(exp > chrono::Utc::now().timestamp());
         assert!(!jti.is_empty());
+        assert!(!family_id.is_empty());
 
         let claims = service.verify_refresh(&token).unwrap();
 
@@ -253,13 +291,39 @@ mod tests {
         assert_eq!(claims.role, Role::Operator);
         assert_eq!(claims.exp, exp);
         assert_eq!(claims.jti, jti);
+        assert_eq!(claims.family_id, Some(family_id));
+    }
+
+    #[test]
+    fn rotating_a_refresh_token_keeps_the_same_family() {
+        let service = service();
+        let (_, _, _, family_id) = service
+            .issue_refresh("operator-123", &Role::Operator)
+            .unwrap();
+
+        let (rotated_token, _, rotated_jti) = service
+            .issue_refresh_with_family("operator-123", &Role::Operator, &family_id)
+            .unwrap();
+
+        let claims = service.verify_refresh(&rotated_token).unwrap();
+        assert_eq!(claims.jti, rotated_jti);
+        assert_eq!(claims.family_id, Some(family_id));
+    }
+
+    #[test]
+    fn access_tokens_carry_no_family_id() {
+        let service = service();
+        let (token, _) = service.issue("operator-123", &Role::Operator).unwrap();
+        let claims = service.verify(&token).unwrap();
+
+        assert_eq!(claims.family_id, None);
     }
 
     #[test]
     fn refresh_token_lifetime_exceeds_access_token_lifetime() {
         let service = service();
         let (_, access_exp) = service.issue("operator-123", &Role::Operator).unwrap();
-        let (_, refresh_exp, _) = service
+        let (_, refresh_exp, _, _) = service
             .issue_refresh("operator-123", &Role::Operator)
             .unwrap();
 
@@ -280,7 +344,7 @@ mod tests {
     #[test]
     fn refresh_token_is_rejected_by_verify() {
         let service = service();
-        let (token, _, _) = service
+        let (token, _, _, _) = service
             .issue_refresh("operator-123", &Role::Operator)
             .unwrap();
 
