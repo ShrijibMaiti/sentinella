@@ -1,26 +1,32 @@
+use std::sync::Arc;
+
 use axum::{
     extract::FromRequestParts,
     http::{request::Parts, StatusCode},
     Json,
 };
 
-use crate::auth::roles::Role;
-use crate::errors::ApiError;
+use crate::{
+    auth::{
+        revocation::RevocationStore,
+        roles::Role,
+        service::{TokenError, TokenService},
+    },
+    errors::ApiError,
+};
 
-/// Decoded from a verified access token. `sub` is the operator ID — this is the *only*
-/// legitimate source for `Policy.set_by`; never take it from a request body.
-#[derive(Debug, Clone, PartialEq)]
+/// Claims decoded only after successful PASETO authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthClaims {
+    /// Operator ID — the only legitimate source for Policy.set_by.
     pub sub: String,
     pub role: Role,
-    /// Unix timestamp (seconds) the access token expires at — the `exp` PASETO claim.
-    /// `/api/stream` uses this to close the connection when the token's 5-minute
-    /// lifetime runs out, forcing the client to reconnect with a fresh token.
+    /// Unix timestamp when this access token expires.
     pub exp: i64,
+    /// Unique token ID.
+    pub jti: String,
 }
 
-/// Extracts and verifies the bearer token on any route that needs `AuthClaims`.
-/// Usage: add `claims: AuthClaims` as a handler argument.
 impl<S> FromRequestParts<S> for AuthClaims
 where
     S: Send + Sync,
@@ -31,22 +37,74 @@ where
         let header = parts
             .headers
             .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "missing_token",
+                    "Authorization: Bearer <token> header is required",
+                )
+            })?;
 
-        match header {
-            None => Err(ApiError::new(
+        let header = header.to_str().map_err(|_| {
+            ApiError::new(
                 StatusCode::UNAUTHORIZED,
-                "missing_token",
-                "Authorization: Bearer <token> header is required",
-            )),
-            // TODO(Day 2): verify the PASETO v4.local signature and claims, including expiry.
-            // Until verification is implemented, reject every present token rather than
-            // accepting an unverified identity.
-            Some(_bearer) => Err(ApiError::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "auth_not_implemented",
-                "token verification lands on Day 2",
-            )),
+                "invalid_token",
+                "Authorization header is invalid",
+            )
+        })?;
+
+        let token = header
+            .strip_prefix("Bearer ")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "A valid Bearer token is required",
+                )
+            })?;
+
+        let service = parts.extensions.get::<Arc<TokenService>>().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "auth_configuration_error",
+                "Token verification service is not configured",
+            )
+        })?;
+
+        let verified = service.verify(token).map_err(|error| {
+            let (code, message) = match error {
+                TokenError::Expired => ("token_expired", "Access token has expired"),
+                _ => ("invalid_token", "Access token is invalid"),
+            };
+
+            ApiError::new(StatusCode::UNAUTHORIZED, code, message)
+        })?;
+
+        let revocation_store = parts
+            .extensions
+            .get::<Arc<dyn RevocationStore>>()
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "auth_configuration_error",
+                    "Revocation store is not configured",
+                )
+            })?;
+
+        if revocation_store.is_revoked(&verified.jti) {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "token_revoked",
+                "Access token has been revoked",
+            ));
         }
+
+        Ok(AuthClaims {
+            sub: verified.sub,
+            role: verified.role,
+            exp: verified.exp,
+            jti: verified.jti,
+        })
     }
 }

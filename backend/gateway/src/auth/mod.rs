@@ -1,4 +1,8 @@
+pub mod credentials;
+pub mod refresh_store;
+pub mod revocation;
 pub mod roles;
+pub mod service;
 pub mod token;
 
 use axum::{http::StatusCode, Json};
@@ -27,6 +31,7 @@ mod tests {
         AuthClaims {
             sub: "test-operator".to_string(),
             role,
+            jti: "test-token".to_string(),
             exp: 0, // These tests only check role gating, not expiry.
         }
     }
