@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use sentinella_types::remediation::Policy;
 
+use crate::auth::require_operator;
 use crate::auth::token::AuthClaims;
 use crate::errors::{ApiError, ApiJson, ApiPath};
 use crate::fixtures;
@@ -24,9 +25,8 @@ pub async fn set_non_downgradable(
     claims: AuthClaims,
     ApiJson(body): ApiJson<SetPolicyRequest>,
 ) -> Result<Json<Policy>, (StatusCode, Json<ApiError>)> {
-    // TODO(Day 2): check claims.role permits this (roles::Role::Operator/Admin) before
-    // proceeding — right now AuthClaims extraction itself always 501s, so this is
-    // unreachable until auth lands, which is intentional.
+    require_operator(&claims)?;
+
     Ok(Json(fixtures::policy_for(
         service,
         body.non_downgradable,
