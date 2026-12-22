@@ -1,0 +1,170 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-21T18:00:00Z",
+  "title": "Design System: Sentinella",
+  "extensions": {
+    "colorMeta": {
+      "ground": { "role": "neutral", "displayName": "Ground Black", "canonical": "#0a0a0a", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#262626", "#525252", "#a3a3a3", "#fafafa"] },
+      "panel": { "role": "neutral", "displayName": "Node Grey", "canonical": "#121212", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#262626", "#525252", "#a3a3a3", "#fafafa"] },
+      "raised": { "role": "neutral", "displayName": "Raised Grey", "canonical": "#1a1a1a", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#262626", "#525252", "#a3a3a3", "#fafafa"] },
+      "well": { "role": "neutral", "displayName": "Well Grey", "canonical": "#1f1f1f", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#262626", "#525252", "#a3a3a3", "#fafafa"] },
+      "line": { "role": "neutral", "displayName": "Hairline", "canonical": "#262626", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#262626", "#525252", "#a3a3a3", "#fafafa"] },
+      "edge": { "role": "neutral", "displayName": "Edge Grey", "canonical": "#525252", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#262626", "#525252", "#a3a3a3", "#fafafa"] },
+      "dot": { "role": "neutral", "displayName": "Canvas Dot", "canonical": "#292929", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#292929", "#525252", "#a3a3a3", "#fafafa"] },
+      "ink": { "role": "neutral", "displayName": "Ink", "canonical": "#e6e6e6", "tonalRamp": ["#0a0a0a", "#262626", "#525252", "#8a8a8a", "#a3a3a3", "#d4d4d4", "#e6e6e6", "#fafafa"] },
+      "muted": { "role": "neutral", "displayName": "Muted", "canonical": "#a3a3a3", "tonalRamp": ["#0a0a0a", "#262626", "#525252", "#8a8a8a", "#a3a3a3", "#d4d4d4", "#e6e6e6", "#fafafa"] },
+      "faint": { "role": "neutral", "displayName": "Faint", "canonical": "#8a8a8a", "tonalRamp": ["#0a0a0a", "#262626", "#525252", "#8a8a8a", "#a3a3a3", "#d4d4d4", "#e6e6e6", "#fafafa"] },
+      "primary": { "role": "primary", "displayName": "Plain White", "canonical": "#fafafa", "tonalRamp": ["#0a0a0a", "#262626", "#404040", "#525252", "#a3a3a3", "#d4d4d4", "#fafafa", "#ffffff"] },
+      "primary-ink": { "role": "neutral", "displayName": "Ground Black (on white)", "canonical": "#0a0a0a", "tonalRamp": ["#0a0a0a", "#121212", "#1a1a1a", "#1f1f1f", "#262626", "#525252", "#a3a3a3", "#fafafa"] },
+      "classical": { "role": "tertiary", "displayName": "Classical Amber", "canonical": "#e68a33", "tonalRamp": ["#2a1606", "#4a270c", "#7a4316", "#ad6224", "#e68a33", "#eea866", "#f5c999", "#fbe9d6"] },
+      "hybrid": { "role": "tertiary", "displayName": "Hybrid Blue", "canonical": "#6b93f0", "tonalRamp": ["#0c1630", "#162a58", "#26438a", "#3f63c0", "#6b93f0", "#93b0f4", "#bccdf8", "#e4ebfc"] },
+      "pqc": { "role": "tertiary", "displayName": "PQC Green", "canonical": "#2eb88a", "tonalRamp": ["#05241a", "#0a3f2e", "#126449", "#1d8e68", "#2eb88a", "#62cca8", "#9cdfc8", "#d6f2e8"] },
+      "refused": { "role": "tertiary", "displayName": "Refusal Rose", "canonical": "#fb7185", "tonalRamp": ["#3a0a12", "#5e1220", "#8c1c30", "#c63650", "#fb7185", "#fc98a7", "#fdbfc9", "#fee6ea"] }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Hero headline only; two muted lines then an ink line." },
+      "headline": { "displayName": "Headline", "purpose": "Section headings, two-tone by colour. Band runs one step larger, closing CTA one step smaller." },
+      "title": { "displayName": "Title", "purpose": "List-item headings (remediation classes) and the wordmark." },
+      "lead": { "displayName": "Lead", "purpose": "Hero subhead only (17px)." },
+      "body": { "displayName": "Body", "purpose": "Section paragraphs and FAQ answers, 24-40rem measure." },
+      "body-sm": { "displayName": "Body small", "purpose": "Strip cells, node prose, definition values, security points." },
+      "fine": { "displayName": "Fine print", "purpose": "Footnotes and footer text, in sans." },
+      "control": { "displayName": "Control", "purpose": "Buttons, arrow links, FAQ questions, strip-cell names." },
+      "nav": { "displayName": "Nav", "purpose": "Header anchors and the header button." },
+      "label": { "displayName": "Label", "purpose": "Legends, definition terms, panel headers, segmented options, node title bars." },
+      "code": { "displayName": "Code", "purpose": "The scope manifest, 24px line." },
+      "data": { "displayName": "Data", "purpose": "Node bodies, canvas corner labels, state chips, in-development tags." }
+    },
+    "shadows": [
+      { "name": "node-drop", "value": "0 10px 15px -3px rgb(0 0 0 / 0.35)", "purpose": "Graph nodes on a dotted canvas only." },
+      { "name": "selection-underline", "value": "inset 0 -2px 0 var(--color-primary)", "purpose": "Selected stage-strip cell; a state marker, not elevation." }
+    ],
+    "motion": [
+      { "name": "row-in", "value": "row-in 420ms cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "New well rows in the hero graph: 4px rise and fade. Only under prefers-reduced-motion: no-preference." },
+      { "name": "edge-flow", "value": "edge-flow 1.4s linear infinite (stroke-dashoffset to -16)", "purpose": "Dashed edges march along their path. Only under prefers-reduced-motion: no-preference." },
+      { "name": "graph-tick", "value": "1100ms per event, hold 5 ticks, replay", "purpose": "Hero graph loop. With reduced motion the finished state renders and no timer runs." },
+      { "name": "node-state", "value": "300ms colors/opacity", "purpose": "Lit border and 35% dim when a stage is selected." },
+      { "name": "progress-fill", "value": "700ms colors", "purpose": "Remediation progress pips." },
+      { "name": "faq-toggle", "value": "200ms rotate 45deg, motion-safe", "purpose": "FAQ plus icon when a row opens." }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one white action. View the source, in the hero and closing call to action.",
+      "html": "<a class=\"ds-btn-primary\" href=\"#\"><svg viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38v-1.49c-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z\"/></svg>View the source</a>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 16px; border-radius: 6px; background: var(--color-primary, #fafafa); color: var(--color-primary-ink, #0a0a0a); font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 14px; font-weight: 500; text-decoration: none; transition: background-color 150ms; } .ds-btn-primary:hover { background: #ffffff; } .ds-btn-primary:focus-visible { outline: 2px solid var(--color-primary, #fafafa); outline-offset: 3px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Grey action beside or instead of white; the header's Request a scan is its 36px variant.",
+      "html": "<a class=\"ds-btn-secondary\" href=\"#\">Request a scan<svg viewBox=\"0 0 24 24\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M7 17 17 7M7 7h10v10\"/></svg></a>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 16px; border: 1px solid var(--color-line, #262626); border-radius: 6px; background: var(--color-panel, #121212); color: var(--color-ink, #e6e6e6); font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 14px; text-decoration: none; transition: background-color 150ms; } .ds-btn-secondary:hover { background: var(--color-well, #1f1f1f); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--color-primary, #fafafa); outline-offset: 3px; }"
+    },
+    {
+      "name": "Header Navigation",
+      "kind": "nav",
+      "refersTo": "button-header",
+      "description": "Framed sticky header: wordmark, four mono anchors, grey header button.",
+      "html": "<nav class=\"ds-nav\"><span class=\"ds-nav-mark\"><svg viewBox=\"0 0 32 32\" width=\"28\" height=\"28\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"8\" fill=\"#fafafa\"/><path d=\"M22 10.4A8 8 0 1 0 24 16\" fill=\"none\" stroke=\"#0a0a0a\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><circle cx=\"16\" cy=\"16\" r=\"2.9\" fill=\"#0a0a0a\"/></svg>Sentinella</span><ul class=\"ds-nav-links\"><li><a href=\"#\">Product</a></li><li><a href=\"#\">How it works</a></li><li><a href=\"#\">Security</a></li><li><a href=\"#\">Questions</a></li></ul><a class=\"ds-nav-cta\" href=\"#\">Request a scan</a></nav>",
+      "css": ".ds-nav { display: flex; align-items: center; gap: 24px; height: 64px; padding: 0 40px; background: var(--color-ground, #0a0a0a); border: 1px solid var(--color-line, #262626); border-top: 0; font-family: 'Geist Mono Variable', ui-monospace, monospace; } .ds-nav-mark { display: inline-flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; letter-spacing: -0.025em; color: var(--color-ink, #e6e6e6); } .ds-nav-links { display: flex; gap: 32px; margin: 0 auto; padding: 0; list-style: none; font-size: 13px; } .ds-nav-links a { color: var(--color-muted, #a3a3a3); text-decoration: none; transition: color 150ms; } .ds-nav-links a:hover { color: var(--color-ink, #e6e6e6); } .ds-nav-links a:focus-visible, .ds-nav-cta:focus-visible { outline: 2px solid var(--color-primary, #fafafa); outline-offset: 3px; border-radius: 4px; } .ds-nav-cta { display: inline-flex; align-items: center; height: 36px; padding: 0 14px; border: 1px solid var(--color-line, #262626); border-radius: 6px; background: var(--color-panel, #121212); color: var(--color-ink, #e6e6e6); font-size: 13px; text-decoration: none; } .ds-nav-cta:hover { background: var(--color-well, #1f1f1f); }"
+    },
+    {
+      "name": "Node",
+      "kind": "custom",
+      "refersTo": "node",
+      "description": "The FlowForge node on a dotted canvas: 40px title bar (icon, name, aside), wells with state chips, a dashed edge with round handles.",
+      "html": "<div class=\"ds-canvas\"><div class=\"ds-canvas-labels\"><span>estate / payments-api</span><span>Sample data</span></div><div class=\"ds-node\"><div class=\"ds-node-bar\"><svg viewBox=\"0 0 24 24\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/></svg>Remediate<span class=\"ds-node-aside\">proxy</span></div><div class=\"ds-node-body\"><div class=\"ds-well\">X25519MLKEM768<span class=\"ds-chip ds-chip-hybrid\">hybrid</span></div><div class=\"ds-well\">X25519<span class=\"ds-chip ds-chip-classical\">classical, no PQC</span></div></div><span class=\"ds-edge\"><svg viewBox=\"0 0 56 32\" preserveAspectRatio=\"none\"><path d=\"M0 0C28 0 28 32 56 32\" fill=\"none\" stroke=\"#525252\" stroke-width=\"1.25\" stroke-dasharray=\"4 4\" vector-effect=\"non-scaling-stroke\"/></svg><i class=\"ds-handle ds-handle-a\"></i><i class=\"ds-handle ds-handle-b\"></i></span></div></div>",
+      "css": ".ds-canvas { padding: 16px 28px 20px; border: 1px solid var(--color-line, #262626); border-radius: 8px; background-color: var(--color-ground, #0a0a0a); background-image: radial-gradient(var(--color-dot, #292929) 1px, transparent 1px); background-size: 16px 16px; font-family: 'Geist Mono Variable', ui-monospace, monospace; } .ds-canvas-labels { display: flex; justify-content: space-between; margin-bottom: 24px; font-size: 11px; color: var(--color-faint, #8a8a8a); } .ds-node { position: relative; width: 260px; border: 1px solid var(--color-line, #262626); border-radius: 6px; background: var(--color-panel, #121212); box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.35); transition: border-color 300ms; } .ds-node:hover { border-color: #737373; } .ds-node-bar { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border-bottom: 1px solid var(--color-line, #262626); font-size: 12px; color: var(--color-ink, #e6e6e6); } .ds-node-bar svg { color: var(--color-muted, #a3a3a3); } .ds-node-aside { margin-left: auto; font-size: 11px; color: var(--color-faint, #8a8a8a); } .ds-node-body { display: grid; gap: 8px; padding: 12px; font-size: 11px; } .ds-well { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 4px; background: var(--color-well, #1f1f1f); color: var(--color-ink, #e6e6e6); } .ds-chip { margin-left: auto; padding: 2px 6px; border-radius: 4px; } .ds-chip-hybrid { color: var(--color-hybrid, #6b93f0); background: color-mix(in oklab, #6b93f0 10%, transparent); } .ds-chip-classical { color: var(--color-classical, #e68a33); background: color-mix(in oklab, #e68a33 10%, transparent); } .ds-edge { position: absolute; top: 19px; left: 100%; width: 56px; height: 32px; pointer-events: none; } .ds-edge svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; } .ds-handle { position: absolute; width: 8px; height: 8px; border-radius: 9999px; border: 1px solid #808080; background: #616161; } .ds-handle-a { top: -4px; left: -4px; } .ds-handle-b { bottom: -4px; right: -4px; }"
+    },
+    {
+      "name": "State Chips and In-development Tag",
+      "kind": "chip",
+      "refersTo": "chip-hybrid",
+      "description": "State colour only with its word, on a 10% tint; neutral chip; in-development tag for anything unbuilt.",
+      "html": "<div class=\"ds-chips\"><span class=\"ds-schip ds-schip-classical\">classical</span><span class=\"ds-schip ds-schip-hybrid\">hybrid</span><span class=\"ds-schip ds-schip-pqc\">pqc_preferred</span><span class=\"ds-schip ds-schip-neutral\">proxy</span><span class=\"ds-tag-dev\">in development</span></div>",
+      "css": ".ds-chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 11px; } .ds-schip { padding: 2px 6px; border-radius: 4px; } .ds-schip-classical { color: var(--color-classical, #e68a33); background: color-mix(in oklab, #e68a33 10%, transparent); } .ds-schip-hybrid { color: var(--color-hybrid, #6b93f0); background: color-mix(in oklab, #6b93f0 10%, transparent); } .ds-schip-pqc { color: var(--color-pqc, #2eb88a); background: color-mix(in oklab, #2eb88a 10%, transparent); } .ds-schip-neutral { color: var(--color-muted, #a3a3a3); border: 1px solid var(--color-line, #262626); } .ds-tag-dev { padding: 0 6px; line-height: 20px; border: 1px solid var(--color-line, #262626); border-radius: 4px; color: var(--color-faint, #8a8a8a); }"
+    },
+    {
+      "name": "Segmented Control",
+      "kind": "input",
+      "refersTo": "segmented-option",
+      "description": "Radio group drawn as option labels; the scope panel's request controls.",
+      "html": "<fieldset class=\"ds-seg\"><legend>Request</legend><label><input type=\"radio\" name=\"ds-seg\" checked>payments-api :443</label><label><input type=\"radio\" name=\"ds-seg\">payments-api :22</label><label><input type=\"radio\" name=\"ds-seg\">billing :443</label></fieldset>",
+      "css": ".ds-seg { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; border: 0; font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 12px; } .ds-seg legend { width: 100%; margin-bottom: 8px; color: var(--color-faint, #8a8a8a); } .ds-seg label { cursor: pointer; padding: 8px 12px; border: 1px solid var(--color-line, #262626); border-radius: 6px; background: var(--color-panel, #121212); color: var(--color-muted, #a3a3a3); transition: color 150ms; } .ds-seg label:hover { color: var(--color-ink, #e6e6e6); } .ds-seg input { position: absolute; opacity: 0; width: 1px; height: 1px; } .ds-seg label:has(input:checked) { border-color: var(--color-edge, #525252); background: var(--color-well, #1f1f1f); color: var(--color-ink, #e6e6e6); } .ds-seg label:has(input:focus-visible) { outline: 2px solid var(--color-primary, #fafafa); outline-offset: 2px; }"
+    },
+    {
+      "name": "Scope Result",
+      "kind": "card",
+      "refersTo": "scope-panel",
+      "description": "The scope panel's verdict box: checks in order, then an authorised (white) or refused (rose) chip with its message.",
+      "html": "<div class=\"ds-result\"><ol><li class=\"ds-pass\">✓ signatures</li><li class=\"ds-pass\">✓ expiry</li><li class=\"ds-fail\">✕ host</li><li class=\"ds-skip\">– service</li></ol><div class=\"ds-verdict\"><span class=\"ds-refused\">refused</span>billing.internal is not in the manifest.</div></div>",
+      "css": ".ds-result { padding: 16px; border: 1px solid var(--color-line, #262626); border-radius: 6px; background: var(--color-ground, #0a0a0a); font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 12px; } .ds-result ol { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 0; padding: 0; list-style: none; } .ds-pass { color: var(--color-ink, #e6e6e6); } .ds-fail { color: var(--color-refused, #fb7185); } .ds-skip { color: var(--color-faint, #8a8a8a); } .ds-verdict { display: flex; gap: 8px; align-items: center; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--color-line, #262626); font-size: 14px; color: var(--color-ink, #e6e6e6); } .ds-refused { padding: 2px 6px; border-radius: 4px; font-size: 12px; color: var(--color-refused, #fb7185); background: color-mix(in oklab, #fb7185 10%, transparent); }"
+    },
+    {
+      "name": "Section Head",
+      "kind": "custom",
+      "refersTo": "headline",
+      "description": "Every section opens with the heading left and its explanation right, under a border-top rule in the framed column.",
+      "html": "<section class=\"ds-section\"><h2>From the first scan to proof of what changed.</h2><p>Discovery feeds one inventory. Every change to a service is a step you can see, undo and audit.</p></section>",
+      "css": ".ds-section { display: grid; grid-template-columns: 1fr 1fr; gap: 64px; padding: 96px 40px; border-top: 1px solid var(--color-line, #262626); background: var(--color-ground, #0a0a0a); } .ds-section h2 { margin: 0; font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: clamp(1.75rem, 3vw, 2.5rem); font-weight: 500; line-height: 1.15; letter-spacing: -0.04em; color: var(--color-ink, #e6e6e6); text-wrap: balance; } .ds-section p { max-width: 36rem; margin: 8px 0 0; font-family: 'Geist Variable', ui-sans-serif, system-ui, sans-serif; font-size: 16px; line-height: 1.625; color: var(--color-muted, #a3a3a3); }"
+    },
+    {
+      "name": "White Band",
+      "kind": "custom",
+      "refersTo": "band",
+      "description": "Stratum's accent band translated to FlowForge's one colour; one per page, for the promise the page must keep.",
+      "html": "<section class=\"ds-band\"><h2><span>Every step reversible.</span><span class=\"ds-band-sub\">Until you decide it isn't.</span></h2><ol><li>discovered</li><li>staged</li><li>hybrid</li><li>pqc_preferred</li></ol></section>",
+      "css": ".ds-band { padding: 80px 40px; background: var(--color-primary, #fafafa); color: var(--color-primary-ink, #0a0a0a); font-family: 'Geist Mono Variable', ui-monospace, monospace; } .ds-band h2 { margin: 0; font-size: clamp(1.75rem, 3.2vw, 2.75rem); font-weight: 500; line-height: 1.12; letter-spacing: -0.04em; } .ds-band h2 span { display: block; } .ds-band-sub { color: #525252; } .ds-band ol { display: flex; flex-wrap: wrap; gap: 32px; margin: 40px 0 0; padding: 0; list-style: none; font-size: 12px; } .ds-band li { padding: 4px 8px; border: 1px solid #d4d4d4; border-radius: 4px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Node Editor in the Blueprint Frame",
+    "overview": "Sentinella is drawn as a working node editor set inside an architectural page. The tool half comes from FlowForge (bound by the user in PRODUCT.md's Brand Commitments): a near-black neutral ground, grey node surfaces with 40px title bars, darker input wells, 1px hairlines, dashed edges between round handles, and a dotted canvas. The page half comes from Stratum: a single framed column with vertical hairlines down both sides, sections ruled across it, crosshair marks where the rules meet the frame, and a heading-left / paragraph-right section opening. The product is never illustrated; it is shown as the graph it actually runs (discover, classify, remediate, ledger), with sample data labelled as such.\n\nThe system is grey by conviction. White is the one action and selection colour; every other surface is a step on a neutral ladder from #0a0a0a to #fafafa. Colour enters only to report a cryptographic state (classical, hybrid, post-quantum, refused) and always beside the word for that state, so nothing depends on hue. Mono type carries the machine voice (headings, labels, navigation, buttons, data); a sans carries the human explanation. Density is calm on the page and tight inside nodes, where 11px mono data sits in wells at 12px padding.\n\nDepth is tonal, not lit: panels sit one step above the ground, wells one step above panels, and the only shadow is a single soft drop under graph nodes so they read as objects on the canvas. There is no glow, no gradient, and no accent hue. The same vocabulary (node, well, edge, canvas dots) is the contract for the future operator console.",
+    "keyCharacteristics": [
+      "Neutral grey ladder; white is the only action colour.",
+      "State colour only for crypto state, always with its word.",
+      "Geist Mono for structure and data, Geist Sans for prose.",
+      "Node-editor components: title bar, wells, handles, dashed edges, dotted canvas.",
+      "A 78rem framed column with vertical hairlines, crosshairs and border-top section rules.",
+      "Radii of 4 to 8px; flat tonal layering with one soft node shadow."
+    ],
+    "rules": [
+      { "name": "The One White Rule", "body": "White is the only colour that means \"act\" or \"selected\". No second accent, no coloured buttons, no coloured links.", "section": "colors" },
+      { "name": "The Word Beside the Colour Rule", "body": "A state colour never appears without the state's word next to it, and never on anything that is not a crypto or authorisation state. Remove the colour and the meaning must survive.", "section": "colors" },
+      { "name": "The Grey Ladder Rule", "body": "Surfaces step ground, panel, well (each one notch lighter); a component is placed by stepping, not by inventing a new grey.", "section": "colors" },
+      { "name": "The Machine Voice Rule", "body": "If it is a heading, label, control, nav item or a value, it is mono. If it is a sentence of explanation, it is sans.", "section": "typography" },
+      { "name": "The Two-Tone Heading Rule", "body": "Multi-line headings split by colour, not weight: the setup line in muted, the claim in ink. Weight stays 500.", "section": "typography" },
+      { "name": "The Ruled Frame Rule", "body": "Sections are separated by a hairline across the frame, never by background changes or spacing alone. The one exception is the white band.", "section": "layout" },
+      { "name": "The One Shadow Rule", "body": "Only nodes on a canvas cast a shadow. Panels, buttons and cards stay flat.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do keep white (#fafafa) as the only action and selection colour: primary button, selected underline, progress, focus ring, \"authorised\".",
+      "Do put the state word beside every state colour, as text on a 10% tint of that colour.",
+      "Do set headings, labels, nav, buttons and data in Geist Mono, and running prose in Geist Sans.",
+      "Do build tool surfaces from the node vocabulary: 40px title bar (icon, name, aside), well rows, round handles, dashed edges via the shared `Edge`, and the `canvas-dots` field. The operator console reuses this vocabulary rather than inventing cards.",
+      "Do place every page section inside the 78rem framed column and separate sections with a border-top hairline, with crosshairs where rules meet the frame.",
+      "Do open sections with SectionHead: heading left, paragraph right.",
+      "Do label anything illustrative as \"Sample data\" and anything unbuilt as \"in development\".",
+      "Do gate every animation behind `prefers-reduced-motion: no-preference` and render the finished state when motion is reduced.",
+      "Do stagger nodes in a constrained grid by 32px so sideways edges read as S-curves."
+    ],
+    "donts": [
+      "Don't add a second accent hue, coloured buttons, gradients or glows.",
+      "Don't use classical, hybrid, pqc or refused colours for decoration, emphasis or branding.",
+      "Don't use faint (#8a8a8a) for body copy; it is for metadata only.",
+      "Don't add shadows to anything but nodes on a canvas.",
+      "Don't add controls that do nothing on a static figure (zoom stacks, minimaps).",
+      "Don't use more than one white band per page."
+    ]
+  }
+}
