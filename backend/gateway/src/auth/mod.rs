@@ -1,4 +1,5 @@
 pub mod credentials;
+pub mod refresh_store;
 pub mod revocation;
 pub mod roles;
 pub mod service;

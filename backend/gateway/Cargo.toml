@@ -16,6 +16,8 @@ futures-util = "0.3"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 pasetors = { version = "0.9.0", default-features = false, features = ["std", "v4"] }
 subtle = "2.6.1"
+axum-extra = { version = "0.10", features = ["cookie"] }
+time = "0.3"
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
