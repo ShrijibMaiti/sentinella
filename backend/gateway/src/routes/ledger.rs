@@ -62,22 +62,11 @@ pub struct InclusionProof {
 }
 
 /// `GET /api/ledger` — signed entries + tree head.
-/// TODO(Day 5): back this with `control_plane::ledger::merkle` once it exists; this is
-/// a fixture shaped like the eventual response, not a real Merkle tree.
-pub async fn get_ledger() -> Json<LedgerPage> {
-    Json(LedgerPage {
-        items: vec![],
-        tree_head: TreeHead {
-            tree_size: 0,
-            root_hash: String::new(),
-            timestamp: Utc::now(),
-            signature: WireDualSignature {
-                ed25519: String::new(),
-                ml_dsa_65: String::new(),
-            },
-        },
-        next_cursor: None,
-    })
+///
+/// The Merkle tree and dual-signed tree-head primitives exist, but the
+/// persistent ledger store and signing-key integration are not wired yet.
+pub async fn get_ledger() -> (StatusCode, Json<ApiError>) {
+    ApiError::not_implemented("ledger storage and signed tree-head integration are pending")
 }
 
 /// `GET /api/ledger/:id/proof` — inclusion proof, load-bearing for the frontend's
