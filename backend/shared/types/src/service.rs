@@ -43,6 +43,15 @@ pub struct Service {
     /// Version of `tls_library`. The interposer needs a library that implements
     /// X25519MLKEM768, so the scorer must check this before choosing it.
     pub tls_library_version: Option<String>,
+    /// Whether the program serving it uses a hardware security module (a PKCS#11 module), so its
+    /// private key cannot be moved or replaced from outside. Such a service is only ever planned.
+    pub key_in_hardware: bool,
+}
+
+/// Whether an OpenSSL of this version implements X25519MLKEM768, which arrived in 3.5.
+pub fn openssl_has_hybrid(version: &str) -> bool {
+    let mut numbers = version.split('.').map_while(|n| n.parse::<u32>().ok());
+    (numbers.next(), numbers.next()) >= (Some(3), Some(5))
 }
 
 /// One observed connection in the dependency graph.

@@ -50,6 +50,7 @@ pub fn services() -> Vec<Service> {
             link_type: LinkType::Dynamic,
             tls_library: Some("openssl".into()),
             tls_library_version: Some("3.0.13".into()),
+            key_in_hardware: false,
         },
         Service {
             id: SVC_B_8443,
@@ -59,6 +60,7 @@ pub fn services() -> Vec<Service> {
             link_type: LinkType::Static,
             tls_library: Some("boringssl".into()),
             tls_library_version: None,
+            key_in_hardware: false,
         },
     ]
 }
@@ -134,7 +136,7 @@ pub fn findings() -> Vec<Finding> {
 }
 
 /// `/api/findings/:id` adds a free-text rationale alongside the `Finding`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FindingDetail {
     #[serde(flatten)]
     pub finding: Finding,

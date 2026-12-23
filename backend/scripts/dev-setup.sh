@@ -19,6 +19,8 @@ issue() { # <directory> <dns name>
 }
 issue control-plane localhost
 issue agent agent.dev.test
+# Encrypts the console's access and refresh tokens.
+head -c 32 /dev/urandom > .dev/control-plane/gateway.key
 
 # What the proxy shows to clients of the testbed: a classical certificate for those of today, and
 # an ML-DSA one for those that can verify it.
@@ -65,8 +67,9 @@ cp .dev/scope.pub .dev/control-plane/
 cp .dev/scope.pub .dev/agent/
 
 cat <<'MSG'
-Ready. Run these from backend/, in two terminals:
-  cargo run -p sentinella-control-plane --bin sentinella-control-plane -- .dev/control-plane 127.0.0.1:7443
+Ready. Run these from backend/, in two terminals. The first also serves the console API on :3000:
+  SENTINELLA_DEV_LOGINS=1 cargo run -p sentinella-control-plane --bin sentinella-control-plane -- \
+    .dev/control-plane 127.0.0.1:7443 127.0.0.1:3000 http://localhost:5173
   cargo run -p sentinella-agent -- .dev/agent https://localhost:7443
 The agent sees live traffic and puts proxies in front of services only as root:
   cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7443

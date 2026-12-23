@@ -10,11 +10,12 @@ pretend fix.
 [![CI](https://github.com/ShrijibMaiti/sentinella/actions/workflows/ci.yml/badge.svg)](https://github.com/ShrijibMaiti/sentinella/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/backend-Rust-b7410e)
 ![React](https://img.shields.io/badge/frontend-React%2019-149eca)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![PQC](https://img.shields.io/badge/PQC-X25519MLKEM768%20%C2%B7%20ML--DSA--65-2eb88a)
 
 > **Status: in development.** Discovery, both remediations, the lifecycle with rollback, and the
-> signed scope are built and tested. The inventory, the ledger and the operator console are not
-> finished yet. See [Status](#status).
+> signed scope are built and tested. The operator console is built; the inventory store and the
+> ledger it reads from are not finished yet. See [Status](#status).
 
 ---
 
@@ -40,7 +41,7 @@ flowchart LR
   ui["Operator console"]
   cp <-- "gRPC over mTLS<br/>X25519MLKEM768 · ML-DSA-65 only" --> agent
   ui --> gw
-  gw -. "in progress" .-> cp
+  gw -- "live handshakes<br/>(same process)" --> cp
 ```
 
 1. **Discover.** The agent finds TLS and crypto in three ways. Each finding records which method
@@ -61,6 +62,10 @@ flowchart LR
    | **Auto-fix** | An interposer library loaded with `LD_PRELOAD` adds `X25519MLKEM768` to the OpenSSL the service already has | Dynamic OpenSSL 3.5+, run by systemd or Docker | One restart, at `hybrid` |
    | **Proxy** | A proxy takes over the service's port inside the host and terminates hybrid TLS in front of it | Anything that speaks TLS over TCP, including static binaries | One local hop |
    | **Plan only** | A plan item with an owner and a reason | Keys in hardware, appliances, anything that can't change from outside | Someone still does the work |
+
+   The answer is chosen per finding, and only for what the fix really does. The interposer changes
+   key exchange but not the certificate, so a classical certificate on an interposed service is a
+   proxy finding. A service whose key is in an HSM is planned whole: a proxy would replace that key.
 
    Details are in [`INTERPOSER.md`](backend/agent/INTERPOSER.md) and [`PROXY.md`](backend/agent/PROXY.md).
 
@@ -91,11 +96,11 @@ flowchart LR
 | Control plane ↔ agent mTLS, post-quantum only | ✅ Built and tested |
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
 | Landing page | ✅ Built |
-| Gateway REST API and live stream | 🚧 Routes exist and serve fixtures; auth in progress |
+| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes, other routes still serve fixtures, sign-in has test accounts only |
 | Inventory and CBOM (CycloneDX) export | 🚧 In development |
 | Signed, append-only ledger with inclusion proofs | 🚧 In development |
-| Operator console | 🚧 In development |
-| Automatic sorting into auto-fix, proxy or plan | 🚧 In development |
+| Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands, and the ledger view waits on ledger storage |
+| Automatic sorting into auto-fix, proxy or plan | 🚧 The rule is built and tested, and agents detect keys held in hardware; it runs on stored findings once the risk scorer lands |
 
 ## Repository
 
@@ -152,8 +157,9 @@ cd backend
 ### 3. Run the control plane and an agent
 
 ```bash
-# terminal 1
-cargo run -p sentinella-control-plane --bin sentinella-control-plane -- .dev/control-plane 127.0.0.1:7443
+# terminal 1: agents connect on :7443, the console API listens on :3000
+SENTINELLA_DEV_LOGINS=1 cargo run -p sentinella-control-plane --bin sentinella-control-plane -- \
+  .dev/control-plane 127.0.0.1:7443 127.0.0.1:3000 http://localhost:5173
 
 # terminal 2: as root, so the agent sees live traffic and can run proxies
 cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7443
@@ -176,6 +182,9 @@ cd frontend
 npm ci
 npm run dev                      # http://localhost:5173, /api forwarded to the gateway on :3000
 ```
+
+The console is at http://localhost:5173/app. With `SENTINELLA_DEV_LOGINS=1` set on the control plane, sign in
+as `viewer`, `operator` or `admin`, each with the password `<name>-dev-pw`.
 
 ## Tests
 
@@ -227,3 +236,7 @@ The eBPF probe only reads memory. It cannot change or block a connection.
 - [The proxy](backend/agent/PROXY.md)
 - [The testbed](docker/testbed/README.md)
 - [Frontend](frontend/README.md) · [Product context](frontend/PRODUCT.md) · [Design system](frontend/DESIGN.md)
+
+## License
+
+[Apache License 2.0](LICENSE).
