@@ -134,7 +134,7 @@ pub fn findings() -> Vec<Finding> {
 }
 
 /// `/api/findings/:id` adds a free-text rationale alongside the `Finding`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FindingDetail {
     #[serde(flatten)]
     pub finding: Finding,

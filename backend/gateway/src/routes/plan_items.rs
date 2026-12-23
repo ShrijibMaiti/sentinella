@@ -1,8 +1,10 @@
-use axum::Json;
+use std::sync::Arc;
+
+use axum::{Extension, Json};
 
 use sentinella_types::remediation::PlanItem;
 
-use crate::fixtures;
+use crate::store::EstateStore;
 
 #[derive(Debug, serde::Serialize)]
 pub struct PlanItemsResponse {
@@ -11,9 +13,11 @@ pub struct PlanItemsResponse {
 }
 
 /// `GET /api/plan-items` — returns a paginated response.
-pub async fn get_plan_items() -> Json<PlanItemsResponse> {
+pub async fn get_plan_items(
+    Extension(store): Extension<Arc<dyn EstateStore>>,
+) -> Json<PlanItemsResponse> {
     Json(PlanItemsResponse {
-        items: fixtures::plan_items(),
+        items: store.plan_items(),
         next_cursor: None,
     })
 }
