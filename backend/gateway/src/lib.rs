@@ -21,6 +21,7 @@ pub mod auth;
 pub mod errors;
 pub mod fixtures;
 pub mod sse;
+pub mod store;
 
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ use crate::auth::credentials::CredentialStore;
 use crate::auth::refresh_store::RefreshTokenStore;
 use crate::auth::revocation::RevocationStore;
 use crate::auth::service::TokenService;
+use crate::store::EstateStore;
 
 /// Wraps the configured Origin the gateway accepts on cookie-mutating auth
 /// routes (`/api/auth/refresh`, `/api/auth/logout`). Distinct newtype so it
@@ -54,6 +56,7 @@ pub fn router(
     refresh_token_store: Arc<dyn RefreshTokenStore>,
     allowed_origin: AllowedOrigin,
     credential_store: Arc<dyn CredentialStore>,
+    estate_store: Arc<dyn EstateStore>,
 ) -> Router {
     Router::new()
         // Estate
@@ -112,6 +115,7 @@ pub fn router(
         .layer(Extension(refresh_token_store))
         .layer(Extension(allowed_origin))
         .layer(Extension(credential_store))
+        .layer(Extension(estate_store))
 }
 
 async fn fallback() -> impl axum::response::IntoResponse {
@@ -134,6 +138,7 @@ mod tests {
     use crate::auth::revocation::{InMemoryRevocationStore, RevocationStore};
     use crate::auth::service::TokenService;
     use crate::sse;
+    use crate::store::{EstateStore, InMemoryEstateStore};
     use crate::AllowedOrigin;
     use axum::{
         body::Body,
@@ -164,6 +169,10 @@ mod tests {
         Arc::new(StaticCredentialStore::new())
     }
 
+    fn test_estate_store() -> Arc<dyn EstateStore> {
+        Arc::new(InMemoryEstateStore::new())
+    }
+
     async fn request(method: Method, uri: &str, body: &str) -> (StatusCode, String) {
         let (_tx, response) = request_with_sender(method, uri, body).await;
         response
@@ -183,6 +192,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
@@ -332,6 +342,7 @@ mod tests {
                     test_refresh_token_store(),
                     test_allowed_origin(),
                     test_credential_store(),
+                    test_estate_store(),
                 )
                 .oneshot(
                     Request::builder()
@@ -418,6 +429,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
@@ -472,6 +484,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
@@ -497,6 +510,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
@@ -518,6 +532,7 @@ mod tests {
         let revocation_store = test_revocation_store();
         let refresh_token_store = test_refresh_token_store();
         let credential_store = test_credential_store();
+        let estate_store = test_estate_store();
 
         let build_router = || {
             let (tx, _rx) = tokio::sync::broadcast::channel(16);
@@ -528,6 +543,7 @@ mod tests {
                 refresh_token_store.clone(),
                 test_allowed_origin(),
                 credential_store.clone(),
+                estate_store.clone(),
             )
         };
 
@@ -642,6 +658,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
@@ -662,6 +679,7 @@ mod tests {
         let revocation_store = test_revocation_store();
         let refresh_token_store = test_refresh_token_store();
         let credential_store = test_credential_store();
+        let estate_store = test_estate_store();
 
         let build_router = || {
             let (tx, _rx) = tokio::sync::broadcast::channel(16);
@@ -672,6 +690,7 @@ mod tests {
                 refresh_token_store.clone(),
                 test_allowed_origin(),
                 credential_store.clone(),
+                estate_store.clone(),
             )
         };
 
@@ -759,6 +778,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
@@ -789,6 +809,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
@@ -825,6 +846,7 @@ mod tests {
             test_refresh_token_store(),
             test_allowed_origin(),
             test_credential_store(),
+            test_estate_store(),
         )
         .oneshot(
             Request::builder()
