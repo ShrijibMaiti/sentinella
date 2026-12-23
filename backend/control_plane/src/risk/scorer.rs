@@ -10,6 +10,10 @@ pub fn remediation_class(service: Option<&Service>) -> RemediationClass {
         return RemediationClass::Plan;
     };
 
+    if service.key_in_hardware {
+        return RemediationClass::Plan;
+    }
+
     let is_dynamic_openssl_35_plus = service.link_type == LinkType::Dynamic
         && service.tls_library.as_deref() == Some("openssl")
         && service
@@ -59,6 +63,7 @@ mod tests {
             link_type,
             tls_library: tls_library.map(String::from),
             tls_library_version: tls_library_version.map(String::from),
+            key_in_hardware: false,
         }
     }
 
@@ -88,6 +93,28 @@ mod tests {
     #[test]
     fn no_tls_library_falls_to_plan_until_tls_detection_lands() {
         let s = service(LinkType::Unknown, None, None);
+        assert_eq!(remediation_class(Some(&s)), RemediationClass::Plan);
+    }
+}
+
+#[cfg(test)]
+mod key_in_hardware_tests {
+    use super::*;
+    use sentinella_types::service::Proto;
+    use uuid::Uuid;
+
+    #[test]
+    fn key_in_hardware_is_always_plan() {
+        let s = Service {
+            id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+            port: 443,
+            proto: Proto::Tcp,
+            link_type: LinkType::Dynamic,
+            tls_library: Some("openssl".into()),
+            tls_library_version: Some("3.5.0".into()),
+            key_in_hardware: true,
+        };
         assert_eq!(remediation_class(Some(&s)), RemediationClass::Plan);
     }
 }

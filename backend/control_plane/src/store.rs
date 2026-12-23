@@ -216,6 +216,7 @@ mod tests {
 
         store
             .record(Discovery::Service(Service {
+                key_in_hardware: false,
                 id,
                 host_id,
                 port: 443,
@@ -229,6 +230,7 @@ mod tests {
 
         store
             .record(Discovery::Service(Service {
+                key_in_hardware: false,
                 id,
                 host_id,
                 port: 443,
@@ -255,6 +257,7 @@ mod tests {
 
         store
             .record(Discovery::Service(Service {
+                key_in_hardware: false,
                 id,
                 host_id,
                 port: 443,
