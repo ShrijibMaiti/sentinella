@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    INSERT INTO services (id, host_id, port, proto, link_type, key_in_hardware)\n                    VALUES ($1, $2, $3, $4, 'unknown', false)\n                    ON CONFLICT (id) DO NOTHING\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "210fb3cbf1e0f13370c556f78c4c3bda021a19ab2b652eb3d5c2c12bad24d2ae"
+}

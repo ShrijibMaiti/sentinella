@@ -10,7 +10,7 @@ use gateway::auth::service::TokenService;
 use gateway::store::InMemoryEstateStore;
 use gateway::AllowedOrigin;
 use sentinella_control_plane::{
-    agents::Agents, authorizer::Authorizer, config::Config, findings::LogStore, grpc,
+    agents::Agents, authorizer::Authorizer, config::Config, grpc, store::PgStore,
 };
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -55,6 +55,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         scope_version = manifest.version, hosts = manifest.hosts.len(),
         expires_at = %manifest.expires_at, "control plane ready"
     );
+    let database_url = std::env::var("DATABASE_URL")
+        .map_err(|_| "DATABASE_URL must be set (e.g. postgres://user:pass@localhost/sentinella)")?;
+    let pool = sqlx::PgPool::connect(&database_url).await?;
+    sqlx::migrate!("../migrations").run(&pool).await?;
+    let store = Arc::new(PgStore::new(pool));
+    store
+        .seed_from_manifest(manifest)
+        .await
+        .map_err(|e| e.to_string())?;
     let authorizer = Arc::new(Authorizer::new(scope));
     let agents = Agents::new(authorizer.clone(), ca.clone(), identity.clone());
     // Whatever needs every handshake, such as the live stream and the health monitor, subscribes here.
@@ -83,7 +92,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
     // Either server stopping stops the process, rather than leaving half a control plane running.
     tokio::select! {
-        served = grpc::serve(agent_listener, ca, identity, authorizer, Arc::new(LogStore)) => served?,
+        served = grpc::serve(agent_listener, ca, identity, authorizer, store) => served?,
         served = axum::serve(console_listener, console) => served?,
     }
     Ok(())
