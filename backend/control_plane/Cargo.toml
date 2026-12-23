@@ -16,6 +16,10 @@ path = "src/bin/scope.rs"
 name = "sentinella-remediate"
 path = "src/bin/remediate.rs"
 
+[[bin]]
+name = "sentinella-backfill"
+path = "src/bin/backfill.rs"
+
 [dependencies]
 aws-lc-rs = "1.20.0"
 axum = "0.8.9"
@@ -30,4 +34,5 @@ tokio-stream = "0.1.19"
 tonic = { version = "0.14.11", features = ["tls-aws-lc"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
-uuid = "1.29.3"
+uuid = { version = "1.29.3", features = ["v4"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "macros", "migrate"] }

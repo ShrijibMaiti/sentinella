@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO hosts (id, fqdn, in_scope) VALUES ($1, $2, true) ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ff565fd229909bf93202bfd3ec3007ce240b0ce3f3fab3e2573a48e6eb1a1846"
+}
