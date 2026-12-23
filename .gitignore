@@ -1,3 +1,6 @@
 target/
 .dev/
 graphify-out/
+
+# Design review screenshots (impeccable); the surface briefs beside them are kept.
+frontend/.impeccable/review/
