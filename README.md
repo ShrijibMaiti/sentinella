@@ -97,11 +97,12 @@ flowchart LR
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
 | Landing page | ✅ Built |
 | Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read through a store interface that serves sample data until the inventory store implements it. Sign-in has test accounts only |
-| Inventory and CBOM (CycloneDX) export | 🚧 In development |
+| Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
+| CBOM (CycloneDX) export, and the console reading the stored inventory | 🚧 In development |
 | Signed, append-only ledger with inclusion proofs | 🚧 In development |
 | Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 In development; `/api/health` reports liveness only |
 | Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands, and the ledger view waits on ledger storage |
-| Automatic sorting into auto-fix, proxy or plan | 🚧 The rule is built and tested, and agents detect keys held in hardware; it runs on stored findings once the risk scorer lands |
+| Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
 
 ## Repository
 
@@ -125,6 +126,7 @@ frontend/                landing page and operator console (Vite, React 19, Tail
 - Linux with kernel 5.8+ and BTF for eBPF. WSL2 works.
 - Rust 1.100.1 (the version CI pins), clang, `libbpf-dev`, `protobuf-compiler`, `nftables`, `iproute2`.
 - **OpenSSL 3.5 or newer**, for ML-DSA and `X25519MLKEM768`.
+- PostgreSQL 15 or newer, for the control plane's store. The Docker command below works.
 - Docker with Compose, for the testbed.
 - Node 26, for the frontend.
 - Root, for eBPF and the proxy. Without root the agent warns and uses the other discovery methods.
@@ -158,7 +160,12 @@ cd backend
 ### 3. Run the control plane and an agent
 
 ```bash
+# once: a local database. The control plane runs its migrations and fills in the scope at startup.
+docker run -d --name sentinella-db -e POSTGRES_PASSWORD=sentinella -e POSTGRES_DB=sentinella \
+  -p 127.0.0.1:5432:5432 postgres:17
+
 # terminal 1: agents connect on :7443, the console API listens on :3000
+export DATABASE_URL=postgres://postgres:sentinella@127.0.0.1:5432/sentinella
 SENTINELLA_DEV_LOGINS=1 cargo run -p sentinella-control-plane --bin sentinella-control-plane -- \
   .dev/control-plane 127.0.0.1:7443 127.0.0.1:3000 http://localhost:5173
 
