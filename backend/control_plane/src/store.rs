@@ -1,10 +1,13 @@
 //! Postgres implementation of [`crate::findings::Store`].
 
 use sentinella_types::finding::Finding;
+use sentinella_types::id::service_id;
 use sentinella_types::remediation::Protection;
+use sentinella_types::scope::ScopeManifest;
 use sentinella_types::service::{GraphEdge, Service};
 use sqlx::PgPool;
 use tonic::async_trait;
+use uuid::Uuid;
 
 use crate::findings::{Discovery, Store};
 
@@ -17,6 +20,61 @@ pub struct PgStore {
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Seeds `hosts` and `services` from a verified scope manifest, so that every
+    /// foreign key a later Discovery references already exists before any agent
+    /// can reach the control plane. Idempotent: call it once per start, right
+    /// after the manifest is loaded. A host dropped from the manifest is marked
+    /// `in_scope = false` rather than deleted, because findings still reference it.
+    pub async fn seed_from_manifest(&self, manifest: &ScopeManifest) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+
+        let host_ids: Vec<Uuid> = manifest.hosts.iter().map(|h| h.host_id).collect();
+        sqlx::query!(
+            "UPDATE hosts SET in_scope = false WHERE in_scope AND NOT (id = ANY($1))",
+            &host_ids,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        for entry in &manifest.hosts {
+            sqlx::query!(
+                r#"
+                INSERT INTO hosts (id, fqdn, subnet, in_scope)
+                VALUES ($1, $2, $3, true)
+                ON CONFLICT (id) DO UPDATE SET
+                    fqdn = EXCLUDED.fqdn,
+                    subnet = EXCLUDED.subnet,
+                    in_scope = true
+                "#,
+                entry.host_id,
+                entry.fqdn,
+                entry.subnet,
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            for service in &entry.services {
+                let id = service_id(entry.host_id, service.port, service.proto);
+                sqlx::query!(
+                    r#"
+                    INSERT INTO services (id, host_id, port, proto, link_type, key_in_hardware)
+                    VALUES ($1, $2, $3, $4, 'unknown', false)
+                    ON CONFLICT (id) DO NOTHING
+                    "#,
+                    id,
+                    entry.host_id,
+                    service.port as i32,
+                    service.proto.as_str(),
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -36,13 +94,14 @@ impl PgStore {
     async fn record_service(&self, s: Service) -> Result<(), Error> {
         sqlx::query!(
             r#"
-            INSERT INTO services (id, host_id, port, proto, link_type, tls_library, tls_library_version)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO services (id, host_id, port, proto, link_type, tls_library, tls_library_version, key_in_hardware)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (id) DO UPDATE SET
                 link_type = EXCLUDED.link_type,
                 tls_library = EXCLUDED.tls_library,
-                tls_library_version = EXCLUDED.tls_library_version
-            WHERE EXCLUDED.link_type <> 'unknown'
+                tls_library_version = EXCLUDED.tls_library_version,
+                key_in_hardware = EXCLUDED.key_in_hardware
+            WHERE EXCLUDED.link_type <> 'unknown' OR EXCLUDED.key_in_hardware
             "#,
             s.id,
             s.host_id,
@@ -51,6 +110,7 @@ impl PgStore {
             s.link_type.as_str(),
             s.tls_library,
             s.tls_library_version,
+            s.key_in_hardware,
         )
         .execute(&self.pool)
         .await?;
@@ -143,6 +203,7 @@ mod tests {
     use chrono::Utc;
     use sentinella_types::finding::{HowFound, Primitive, Usage};
     use sentinella_types::id::{finding_id, service_id};
+    use sentinella_types::scope::{ScopeEntry, ScopeService};
     use sentinella_types::service::{LinkType, Proto};
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -294,5 +355,147 @@ mod tests {
             "x",
             HowFound::ActiveProbe,
         );
+    }
+
+    fn manifest_with(hosts: Vec<ScopeEntry>) -> ScopeManifest {
+        ScopeManifest {
+            version: 1,
+            issued_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::days(1),
+            hosts,
+        }
+    }
+
+    fn bare_entry(host_id: Uuid, fqdn: &str, services: Vec<ScopeService>) -> ScopeEntry {
+        ScopeEntry {
+            host_id,
+            fqdn: fqdn.into(),
+            subnet: None,
+            addresses: vec![],
+            services,
+            scan_paths: vec![],
+        }
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires a live Postgres server; not available in CI"]
+    async fn seed_from_manifest_creates_hosts_and_every_service(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        let manifest = manifest_with(vec![bare_entry(
+            host_id,
+            "seed.test",
+            vec![
+                ScopeService {
+                    port: 443,
+                    proto: Proto::Tcp,
+                },
+                ScopeService {
+                    port: 53,
+                    proto: Proto::Udp,
+                },
+            ],
+        )]);
+
+        store.seed_from_manifest(&manifest).await.unwrap();
+
+        let host = sqlx::query!("SELECT fqdn, in_scope FROM hosts WHERE id = $1", host_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(host.fqdn, "seed.test");
+        assert!(host.in_scope);
+
+        let count = sqlx::query!(
+            "SELECT COUNT(*) as c FROM services WHERE host_id = $1",
+            host_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .c
+        .unwrap();
+        assert_eq!(count, 2, "both the tcp and udp service must be seeded");
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires a live Postgres server; not available in CI"]
+    async fn seed_from_manifest_does_not_overwrite_a_discovered_service(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        let id = service_id(host_id, 443, Proto::Tcp);
+        let manifest = manifest_with(vec![bare_entry(
+            host_id,
+            "seed2.test",
+            vec![ScopeService {
+                port: 443,
+                proto: Proto::Tcp,
+            }],
+        )]);
+
+        store.seed_from_manifest(&manifest).await.unwrap();
+
+        store
+            .record(Discovery::Service(Service {
+                id,
+                host_id,
+                port: 443,
+                proto: Proto::Tcp,
+                link_type: LinkType::Dynamic,
+                tls_library: Some("openssl".into()),
+                tls_library_version: Some("3.5.0".into()),
+                key_in_hardware: false,
+            }))
+            .await
+            .unwrap();
+
+        // A restart re-seeds from the same manifest; it must not clobber real data.
+        store.seed_from_manifest(&manifest).await.unwrap();
+
+        let row = sqlx::query!(
+            "SELECT link_type, tls_library FROM services WHERE id = $1",
+            id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.link_type, "dynamic");
+        assert_eq!(row.tls_library.as_deref(), Some("openssl"));
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires a live Postgres server; not available in CI"]
+    async fn seed_from_manifest_marks_a_dropped_host_out_of_scope(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let kept = Uuid::new_v4();
+        let dropped = Uuid::new_v4();
+
+        store
+            .seed_from_manifest(&manifest_with(vec![
+                bare_entry(kept, "kept.test", vec![]),
+                bare_entry(dropped, "dropped.test", vec![]),
+            ]))
+            .await
+            .unwrap();
+
+        store
+            .seed_from_manifest(&manifest_with(vec![bare_entry(kept, "kept.test", vec![])]))
+            .await
+            .unwrap();
+
+        let dropped_row = sqlx::query!("SELECT in_scope FROM hosts WHERE id = $1", dropped)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !dropped_row.in_scope,
+            "a host missing from the new manifest must be marked out of scope, not deleted"
+        );
+
+        let kept_row = sqlx::query!("SELECT in_scope FROM hosts WHERE id = $1", kept)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(kept_row.in_scope);
     }
 }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE hosts SET in_scope = false WHERE in_scope AND NOT (id = ANY($1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "063908c5ee0e55ce8917b3b4422566ab363c6ef292bcdf02437ca90de1abb716"
+}
