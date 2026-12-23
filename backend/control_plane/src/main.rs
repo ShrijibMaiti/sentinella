@@ -7,6 +7,7 @@ use gateway::auth::refresh_store::InMemoryRefreshTokenStore;
 use gateway::auth::revocation::InMemoryRevocationStore;
 use gateway::auth::roles::Role;
 use gateway::auth::service::TokenService;
+use gateway::store::InMemoryEstateStore;
 use gateway::AllowedOrigin;
 use sentinella_control_plane::{
     agents::Agents, authorizer::Authorizer, config::Config, findings::LogStore, grpc,
@@ -69,7 +70,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => Arc::new(NoLogins),
     };
-    // shortcut: sessions live in memory, so a restart signs everyone out.
+    // shortcut: sessions live in memory, so a restart signs everyone out; and the estate is the
+    // gateway's fixtures until the inventory store implements EstateStore.
     let console = gateway::router(
         handshakes,
         Arc::new(tokens),
@@ -77,6 +79,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::new(InMemoryRefreshTokenStore::new()),
         AllowedOrigin(origin.clone()),
         logins,
+        Arc::new(InMemoryEstateStore::new()),
     );
     // Either server stopping stops the process, rather than leaving half a control plane running.
     tokio::select! {
