@@ -21,13 +21,27 @@ pub mod auth;
 pub mod errors;
 pub mod fixtures;
 pub mod sse;
+pub mod store;
+
+use std::sync::Arc;
 
 use axum::{
     http::StatusCode,
     routing::{get, post},
-    Router,
+    Extension, Router,
 };
 
+use crate::auth::credentials::CredentialStore;
+use crate::auth::refresh_store::RefreshTokenStore;
+use crate::auth::revocation::RevocationStore;
+use crate::auth::service::TokenService;
+use crate::store::EstateStore;
+
+/// Wraps the configured Origin the gateway accepts on cookie-mutating auth
+/// routes (`/api/auth/refresh`, `/api/auth/logout`). Distinct newtype so it
+/// can't be confused with any other `Arc<String>` in request extensions.
+#[derive(Debug, Clone)]
+pub struct AllowedOrigin(pub String);
 use sentinella_types::event::HandshakeEvent;
 use tokio::sync::broadcast;
 
@@ -35,7 +49,15 @@ use tokio::sync::broadcast;
 /// events — created and owned by whoever embeds this router (the control plane, in
 /// production; a throwaway channel that nothing publishes to, for standalone dev use).
 /// Each `/api/stream` client subscribes to it independently via `.subscribe()`.
-pub fn router(handshakes: broadcast::Sender<HandshakeEvent>) -> Router {
+pub fn router(
+    handshakes: broadcast::Sender<HandshakeEvent>,
+    token_service: Arc<TokenService>,
+    revocation_store: Arc<dyn RevocationStore>,
+    refresh_token_store: Arc<dyn RefreshTokenStore>,
+    allowed_origin: AllowedOrigin,
+    credential_store: Arc<dyn CredentialStore>,
+    estate_store: Arc<dyn EstateStore>,
+) -> Router {
     Router::new()
         // Estate
         .route("/api/estate", get(routes::estate::get_estate))
@@ -88,6 +110,12 @@ pub fn router(handshakes: broadcast::Sender<HandshakeEvent>) -> Router {
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(handshakes)
+        .layer(Extension(token_service))
+        .layer(Extension(revocation_store))
+        .layer(Extension(refresh_token_store))
+        .layer(Extension(allowed_origin))
+        .layer(Extension(credential_store))
+        .layer(Extension(estate_store))
 }
 
 async fn fallback() -> impl axum::response::IntoResponse {
@@ -105,14 +133,45 @@ async fn method_not_allowed() -> impl axum::response::IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::router;
+    use crate::auth::credentials::{CredentialStore, StaticCredentialStore};
+    use crate::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
+    use crate::auth::revocation::{InMemoryRevocationStore, RevocationStore};
+    use crate::auth::service::TokenService;
     use crate::sse;
+    use crate::store::{EstateStore, InMemoryEstateStore};
+    use crate::AllowedOrigin;
     use axum::{
         body::Body,
         http::{Method, Request, StatusCode},
         response::IntoResponse,
     };
     use http_body_util::BodyExt;
+    use std::sync::Arc;
     use tower::ServiceExt;
+
+    fn test_token_service() -> Arc<TokenService> {
+        Arc::new(TokenService::from_bytes(&[0x42; 32]).unwrap())
+    }
+
+    fn test_revocation_store() -> Arc<dyn RevocationStore> {
+        Arc::new(InMemoryRevocationStore::new())
+    }
+
+    fn test_refresh_token_store() -> Arc<dyn RefreshTokenStore> {
+        Arc::new(InMemoryRefreshTokenStore::new())
+    }
+
+    fn test_allowed_origin() -> AllowedOrigin {
+        AllowedOrigin("http://127.0.0.1:3000".to_string())
+    }
+
+    fn test_credential_store() -> Arc<dyn CredentialStore> {
+        Arc::new(StaticCredentialStore::new())
+    }
+
+    fn test_estate_store() -> Arc<dyn EstateStore> {
+        Arc::new(InMemoryEstateStore::new())
+    }
 
     async fn request(method: Method, uri: &str, body: &str) -> (StatusCode, String) {
         let (_tx, response) = request_with_sender(method, uri, body).await;
@@ -126,17 +185,25 @@ mod tests {
     ) -> (sse::HandshakePublisher, (StatusCode, String)) {
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
 
-        let response = router(tx.clone())
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_owned()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = router(
+            tx.clone(),
+            test_token_service(),
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
 
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -266,24 +333,30 @@ mod tests {
                 // `.collect()` on the body) would hang forever here. Just check the status
                 // without consuming the body.
                 //
-                // TODO: once PASETO verification (Day 2) is real, this should send a valid
-                // token and expect 200, not 501 — right now every token, real-shaped or
-                // not, hits the "not implemented" branch in auth/token.rs.
+                // PASETO verification is active. A placeholder bearer token must be rejected.
                 let (tx, _rx) = tokio::sync::broadcast::channel(1);
-                let response = router(tx)
-                    .oneshot(
-                        Request::builder()
-                            .method(method.clone())
-                            .uri(uri)
-                            .header("authorization", "Bearer placeholder")
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
+                let response = router(
+                    tx,
+                    test_token_service(),
+                    test_revocation_store(),
+                    test_refresh_token_store(),
+                    test_allowed_origin(),
+                    test_credential_store(),
+                    test_estate_store(),
+                )
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .header("authorization", "Bearer placeholder")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     response.status(),
-                    StatusCode::NOT_IMPLEMENTED,
+                    StatusCode::UNAUTHORIZED,
                     "{method} {uri}"
                 );
                 continue;
@@ -329,6 +402,363 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_succeeds_with_valid_credentials_and_sets_refresh_cookie() {
+        let (status, body) = request(
+            Method::POST,
+            "/api/auth/login",
+            r#"{"username":"viewer","password":"viewer-dev-pw"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(value["access_token"].is_string());
+        assert_eq!(value["token_type"], "Bearer");
+        assert_eq!(value["role"], "viewer");
+    }
+
+    #[tokio::test]
+    async fn login_sets_httponly_refresh_cookie() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(
+            tx,
+            test_token_service(),
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"username":"viewer","password":"viewer-dev-pw"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let set_cookie = response
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .expect("expected a Set-Cookie header")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Path=/api/auth"));
+    }
+
+    #[tokio::test]
+    async fn login_rejects_wrong_password() {
+        let (status, body) = request(
+            Method::POST,
+            "/api/auth/login",
+            r#"{"username":"viewer","password":"wrong"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains(r#""invalid_credentials""#));
+    }
+
+    #[tokio::test]
+    async fn refresh_without_origin_header_is_forbidden() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(
+            tx,
+            test_token_service(),
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/refresh")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn refresh_with_wrong_origin_is_forbidden() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(
+            tx,
+            test_token_service(),
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/refresh")
+                .header("origin", "http://evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn full_login_then_refresh_rotates_the_refresh_cookie() {
+        let token_service = test_token_service();
+        let revocation_store = test_revocation_store();
+        let refresh_token_store = test_refresh_token_store();
+        let credential_store = test_credential_store();
+        let estate_store = test_estate_store();
+
+        let build_router = || {
+            let (tx, _rx) = tokio::sync::broadcast::channel(16);
+            router(
+                tx,
+                token_service.clone(),
+                revocation_store.clone(),
+                refresh_token_store.clone(),
+                test_allowed_origin(),
+                credential_store.clone(),
+                estate_store.clone(),
+            )
+        };
+
+        let login_response = build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"viewer","password":"viewer-dev-pw"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(login_response.status(), StatusCode::OK);
+
+        let set_cookie = login_response
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Extract just "sentinella_refresh=<value>" to forward as a request Cookie.
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        let refresh_response = build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/refresh")
+                    .header("origin", "http://127.0.0.1:3000")
+                    .header("cookie", cookie_pair.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(refresh_response.status(), StatusCode::OK);
+
+        let new_set_cookie = refresh_response
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .expect("expected a rotated Set-Cookie header")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let new_cookie_pair = new_set_cookie.split(';').next().unwrap().to_string();
+
+        // Rotation must produce a different cookie value, not reissue the same one.
+        assert_ne!(cookie_pair, new_cookie_pair);
+
+        // Replaying the now-rotated-away original token must be rejected and
+        // must revoke the whole family: a second refresh with the OLD cookie
+        // should fail.
+        let replay_response = build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/refresh")
+                    .header("origin", "http://127.0.0.1:3000")
+                    .header("cookie", cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(replay_response.status(), StatusCode::UNAUTHORIZED);
+
+        let replay_bytes = replay_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let replay_body = String::from_utf8(replay_bytes.to_vec()).unwrap();
+        assert!(replay_body.contains("refresh_token_reused"));
+
+        // Reuse detection must also kill the NEW token from the same family:
+        // the legitimate rotated token should no longer work either.
+        let after_reuse_response = build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/refresh")
+                    .header("origin", "http://127.0.0.1:3000")
+                    .header("cookie", new_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(after_reuse_response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn logout_without_origin_header_is_forbidden() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(
+            tx,
+            test_token_service(),
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/logout")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn logout_clears_cookie_and_revokes_refresh_family() {
+        let token_service = test_token_service();
+        let revocation_store = test_revocation_store();
+        let refresh_token_store = test_refresh_token_store();
+        let credential_store = test_credential_store();
+        let estate_store = test_estate_store();
+
+        let build_router = || {
+            let (tx, _rx) = tokio::sync::broadcast::channel(16);
+            router(
+                tx,
+                token_service.clone(),
+                revocation_store.clone(),
+                refresh_token_store.clone(),
+                test_allowed_origin(),
+                credential_store.clone(),
+                estate_store.clone(),
+            )
+        };
+
+        let login_response = build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"viewer","password":"viewer-dev-pw"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let set_cookie = login_response
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        let logout_response = build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/logout")
+                    .header("origin", "http://127.0.0.1:3000")
+                    .header("cookie", cookie_pair.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logout_response.status(), StatusCode::NO_CONTENT);
+
+        let cleared_cookie = logout_response
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .expect("expected logout to set a clearing Set-Cookie header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cleared_cookie.contains("Max-Age=0"));
+
+        // The now-logged-out refresh token must no longer work.
+        let refresh_after_logout = build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/refresh")
+                    .header("origin", "http://127.0.0.1:3000")
+                    .header("cookie", cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(refresh_after_logout.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn ledger_returns_not_implemented_until_signed_storage_is_connected() {
         let (status, body) = request(Method::GET, "/api/ledger", "").await;
 
@@ -338,32 +768,109 @@ mod tests {
 
     #[tokio::test]
     async fn stream_requires_authentication() {
-        // TODO: once PASETO verification (Day 2) is real, restore a version of this test
-        // that sends a *valid* token, publishes a fixture event through `tx`, and asserts
-        // the event actually arrives over SSE (status 200, correct event name and payload).
-        // Right now no token can be verified yet, so the strongest honest claim is: the
-        // route is gated at all, and an unauthenticated request never reaches the stream.
+        // An unauthenticated request must never reach the stream.
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
 
-        let response = router(tx)
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/api/stream")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = router(
+            tx,
+            test_token_service(),
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
+    async fn stream_accepts_valid_token() {
+        use crate::auth::roles::Role;
+
+        let service = test_token_service();
+        let (token, _expires_at) = service.issue("test-user", &Role::Viewer).unwrap();
+
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(
+            tx,
+            service,
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/stream")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        // Do not consume the SSE body: the stream is designed to remain open.
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_a_revoked_token() {
+        use crate::auth::roles::Role;
+
+        let service = test_token_service();
+        let store = test_revocation_store();
+
+        let (token, _) = service.issue("test-user", &Role::Viewer).unwrap();
+        let jti = service.verify(&token).unwrap().jti;
+        store.revoke(&jti);
+
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let response = router(
+            tx,
+            service,
+            store,
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/stream")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(value["error"]["code"], "token_revoked");
+    }
+
+    #[tokio::test]
     async fn stream_closes_when_the_token_is_already_expired() {
-        // We can't yet get a real 200 from `/api/stream` (PASETO verification isn't built),
-        // so this exercises `sse::event_stream` directly, bypassing the axum extractor, to
-        // prove the stream-closing behavior itself is correct ahead of that integration.
+        // Exercise stream expiry behavior directly with already-expired claims.
         use crate::auth::roles::Role;
         use crate::auth::token::AuthClaims;
         use crate::sse::event_stream;
@@ -375,6 +882,7 @@ mod tests {
         let already_expired = AuthClaims {
             sub: "test-user".to_string(),
             role: Role::Viewer,
+            jti: "test-token".to_string(),
             exp: 0, // Unix epoch: unambiguously in the past.
         };
 

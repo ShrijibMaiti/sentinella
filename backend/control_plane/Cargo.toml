@@ -18,7 +18,9 @@ path = "src/bin/remediate.rs"
 
 [dependencies]
 aws-lc-rs = "1.20.0"
+axum = "0.8.9"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+gateway = { path = "../gateway" }
 prost = "0.14.6"
 sentinella-crypto = { version = "0.1.0", path = "../crypto" }
 sentinella-proto = { version = "0.1.0", path = "../shared/proto" }

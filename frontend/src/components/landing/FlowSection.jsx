@@ -8,7 +8,7 @@ const STEPS = [
   {
     name: 'Discover',
     icon: Radar,
-    text: "Four methods, so one method's blind spot is another's view: eBPF probes on libssl, active TLS probing, static scanning, and a map of which services talk to which.",
+    text: "Three methods, so one method's blind spot is another's view: eBPF probes on libssl, active TLS probing and static scanning. What eBPF sees also maps which services talk to which.",
   },
   {
     name: 'Inventory',
