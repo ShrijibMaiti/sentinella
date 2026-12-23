@@ -10,6 +10,7 @@ pretend fix.
 [![CI](https://github.com/ShrijibMaiti/sentinella/actions/workflows/ci.yml/badge.svg)](https://github.com/ShrijibMaiti/sentinella/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/backend-Rust-b7410e)
 ![React](https://img.shields.io/badge/frontend-React%2019-149eca)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![PQC](https://img.shields.io/badge/PQC-X25519MLKEM768%20%C2%B7%20ML--DSA--65-2eb88a)
 
 > **Status: in development.** Discovery, both remediations, the lifecycle with rollback, and the
@@ -232,3 +233,7 @@ The eBPF probe only reads memory. It cannot change or block a connection.
 - [The proxy](backend/agent/PROXY.md)
 - [The testbed](docker/testbed/README.md)
 - [Frontend](frontend/README.md) · [Product context](frontend/PRODUCT.md) · [Design system](frontend/DESIGN.md)
+
+## License
+
+[Apache License 2.0](LICENSE).
