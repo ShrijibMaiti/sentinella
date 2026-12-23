@@ -46,7 +46,11 @@ mod tests {
     use sentinella_types::service::Proto;
     use uuid::Uuid;
 
-    fn service(link_type: LinkType, tls_library: Option<&str>, tls_library_version: Option<&str>) -> Service {
+    fn service(
+        link_type: LinkType,
+        tls_library: Option<&str>,
+        tls_library_version: Option<&str>,
+    ) -> Service {
         Service {
             id: Uuid::new_v4(),
             host_id: Uuid::new_v4(),
