@@ -7,6 +7,7 @@ use gateway::auth::credentials::{CredentialStore, StaticCredentialStore};
 use gateway::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
 use gateway::auth::revocation::{InMemoryRevocationStore, RevocationStore};
 use gateway::auth::service::TokenService;
+use gateway::store::{EstateStore, InMemoryEstateStore};
 use gateway::AllowedOrigin;
 
 #[tokio::main]
@@ -26,33 +27,31 @@ async fn main() {
 
     let (handshakes, _rx) = broadcast::channel(16);
 
-    // Standalone dev mode: nothing else publishes real handshake events here, so
-    // emit the fixture event on a timer purely so the stream is visibly alive.
+    // Standalone dev mode: emit a fixture event every five seconds.
     {
         let handshakes = handshakes.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 ticker.tick().await;
-                // Ignore send errors: they just mean no one is currently
-                // subscribed, which is normal and not a problem to log.
                 let _ = handshakes.send(gateway::fixtures::handshake_event());
             }
         });
     }
 
     let revocation_store: Arc<dyn RevocationStore> = Arc::new(InMemoryRevocationStore::new());
+
     let refresh_token_store: Arc<dyn RefreshTokenStore> =
         Arc::new(InMemoryRefreshTokenStore::new());
 
-    // No separate frontend exists in this repo yet; default to the gateway's own
-    // address (same-origin) until a real frontend origin is configured here.
     let allowed_origin = AllowedOrigin(
         std::env::var("GATEWAY_ALLOWED_ORIGIN")
             .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string()),
     );
 
     let credential_store: Arc<dyn CredentialStore> = Arc::new(StaticCredentialStore::new());
+
+    let estate_store: Arc<dyn EstateStore> = Arc::new(InMemoryEstateStore::new());
 
     axum::serve(
         listener,
@@ -63,6 +62,7 @@ async fn main() {
             refresh_token_store,
             allowed_origin,
             credential_store,
+            estate_store,
         ),
     )
     .await
