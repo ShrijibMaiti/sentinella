@@ -32,6 +32,7 @@ pub struct OpenSsl {
 pub struct Server {
     pub link_type: LinkType,
     pub openssl_version: Option<String>,
+    pub key_in_hardware: bool,
 }
 
 #[derive(Debug, Default)]
@@ -183,10 +184,13 @@ impl Snapshot {
     }
 
     fn describe(&self, process: &Process) -> Server {
+        let maps = fs::read_to_string(format!("/proc/{}/maps", process.pid));
+        let key_in_hardware = maps.is_ok_and(|maps| holds_hardware_key(&maps));
         match process.library.and_then(|id| self.libraries.get(&id)) {
             Some(library) => Server {
                 link_type: LinkType::Dynamic,
                 openssl_version: library.version.clone(),
+                key_in_hardware,
             },
             None => Server {
                 // A dynamic program without libssl, such as Java, has its TLS somewhere else.
@@ -195,6 +199,7 @@ impl Snapshot {
                     _ => LinkType::Unknown,
                 },
                 openssl_version: None,
+                key_in_hardware,
             },
         }
     }
@@ -330,6 +335,21 @@ fn published(arguments: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
     ))
 }
 
+/// Whether a process has a PKCS#11 module loaded, as a program does whose key lives in a hardware
+/// security module: OpenSSL's pkcs11 provider or engine, SoftHSM, or a vendor's Cryptoki library.
+// shortcut: a module loaded for something other than the server's key, such as a smartcard reader,
+// also counts. That errs towards planning. Ask the TLS library which key it serves if it matters.
+fn holds_hardware_key(maps: &str) -> bool {
+    const MODULES: [&str; 4] = ["pkcs11", "cryptoki", "softhsm", "cknfast"];
+    let names = maps
+        .lines()
+        .filter_map(|l| l.rsplit_once('/'))
+        .map(|(_, n)| n);
+    names
+        .map(str::to_ascii_lowercase)
+        .any(|name| MODULES.iter().any(|m| name.contains(m)))
+}
+
 /// Every libcrypto contains its version as text: `OpenSSL 3.5.5 27 Jan 2026`.
 fn openssl_version(libcrypto: &[u8]) -> Option<String> {
     const PREFIX: &[u8] = b"OpenSSL ";
@@ -437,5 +457,29 @@ mod tests {
         assert_eq!(public(2, [127, 0, 0, 1], 9000), None);
         let elsewhere = SocketAddr::from(([192, 0, 2, 7], 443));
         assert_eq!(public(2, [192, 0, 2, 7], 443), Some(elsewhere));
+    }
+
+    #[test]
+    fn notices_a_hardware_key() {
+        let line =
+            |path: &str| format!("7f3a1c000000-7f3a1c021000 r-xp 00000000 08:20 1234   {path}\n");
+        let openssl =
+            line("/usr/lib/x86_64-linux-gnu/libssl.so.3") + "7ffd2e000000 rw-p 0 0 0  [stack]\n";
+        assert!(!holds_hardware_key(&openssl));
+        // p11-kit only reads the trust store.
+        assert!(!holds_hardware_key(
+            &(openssl.clone() + &line("/usr/lib/x86_64-linux-gnu/libp11-kit.so.0"))
+        ));
+        for module in [
+            "/usr/lib/x86_64-linux-gnu/ossl-modules/pkcs11.so",
+            "/usr/lib/softhsm/libsofthsm2.so",
+            "/usr/safenet/lunaclient/lib/libCryptoki2_64.so",
+            "/opt/nfast/toolkits/pkcs11/libcknfast.so (deleted)",
+        ] {
+            assert!(
+                holds_hardware_key(&(openssl.clone() + &line(module))),
+                "{module}"
+            );
+        }
     }
 }

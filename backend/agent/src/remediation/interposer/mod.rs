@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, NamedGroup};
-use sentinella_types::service::LinkType;
+use sentinella_types::service::{openssl_has_hybrid, LinkType};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
@@ -80,7 +80,7 @@ impl Target {
         let server = snapshot.servers.get(&port);
         let version = server.and_then(|s| s.openssl_version.as_deref());
         match server.map(|s| s.link_type) {
-            Some(LinkType::Dynamic) if version.is_some_and(has_hybrid) => {}
+            Some(LinkType::Dynamic) if version.is_some_and(openssl_has_hybrid) => {}
             Some(LinkType::Dynamic) => {
                 let version = version.unwrap_or("of an unknown version");
                 return Err(format!("OpenSSL {version} has no X25519MLKEM768, 3.5 does").into());
@@ -403,11 +403,6 @@ fn parse_cgroup(cgroups: &str) -> Option<Runner> {
         .then(|| Runner::Systemd((*unit).to_owned()))
 }
 
-fn has_hybrid(version: &str) -> bool {
-    let mut numbers = version.split('.').map_while(|n| n.parse::<u32>().ok());
-    (numbers.next(), numbers.next()) >= (Some(3), Some(5))
-}
-
 /// Connects as clients would, to see that the policy holds. Waits for the service if it was
 /// `restarted`.
 pub async fn check(
@@ -495,21 +490,6 @@ mod tests {
             ("0::/", None),
         ] {
             assert_eq!(parse_cgroup(cgroup), runner, "{cgroup}");
-        }
-    }
-
-    #[test]
-    fn knows_which_openssl_has_hybrid_groups() {
-        for (version, expected) in [
-            ("3.5.5", true),
-            ("3.10.0", true),
-            ("4.0.0", true),
-            ("3.4.9", false),
-            ("3.0.18", false),
-            ("1.1.1w", false),
-            ("", false),
-        ] {
-            assert_eq!(has_hybrid(version), expected, "{version}");
         }
     }
 
