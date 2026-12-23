@@ -1,7 +1,9 @@
-use axum::Json;
+use std::sync::Arc;
+
+use axum::{Extension, Json};
 use serde::Serialize;
 
-use crate::fixtures;
+use crate::store::EstateStore;
 
 #[derive(Serialize)]
 pub struct EstateGraph {
@@ -9,15 +11,19 @@ pub struct EstateGraph {
     edges: Vec<sentinella_types::service::GraphEdge>,
 }
 
-/// `GET /api/estate` — hosts, each with its services and the discovery methods that found them.
-pub async fn get_estate() -> Json<Vec<fixtures::EstateHost>> {
-    Json(fixtures::estate())
+/// GET /api/estate
+pub async fn get_estate(
+    Extension(store): Extension<Arc<dyn EstateStore>>,
+) -> Json<Vec<crate::fixtures::EstateHost>> {
+    Json(store.estate())
 }
 
-/// `GET /api/estate/graph` — `{nodes, edges}` for the dependency graph.
-pub async fn get_estate_graph() -> Json<EstateGraph> {
+/// GET /api/estate/graph
+pub async fn get_estate_graph(
+    Extension(store): Extension<Arc<dyn EstateStore>>,
+) -> Json<EstateGraph> {
     Json(EstateGraph {
-        nodes: fixtures::services(),
-        edges: fixtures::graph_edges(),
+        nodes: store.services(),
+        edges: store.graph_edges(),
     })
 }

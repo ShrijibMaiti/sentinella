@@ -1,4 +1,6 @@
-use axum::{http::StatusCode, Json};
+use std::sync::Arc;
+
+use axum::{http::StatusCode, Extension, Json};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -7,7 +9,7 @@ use sentinella_types::remediation::{Remediation, State};
 use crate::auth::require_operator;
 use crate::auth::token::AuthClaims;
 use crate::errors::{ApiError, ApiPath};
-use crate::fixtures;
+use crate::store::EstateStore;
 
 #[derive(Serialize)]
 pub struct RemediationsPage {
@@ -16,15 +18,18 @@ pub struct RemediationsPage {
 }
 
 /// `GET /api/remediations` — `{items, next_cursor}`.
-pub async fn get_remediations() -> Json<RemediationsPage> {
+pub async fn get_remediations(
+    Extension(store): Extension<Arc<dyn EstateStore>>,
+) -> Json<RemediationsPage> {
     Json(RemediationsPage {
-        items: fixtures::remediations(),
+        items: store.remediations(),
         next_cursor: None,
     })
 }
 
-// TODO(Day 3+): replace `fixtures::advance_remediation` with a real call into Mainak's
-// orchestrator; right now this computes the "as if" result without persisting anything.
+// TODO(Day 3+): replace fixture-backed state transitions with calls into
+// Mainak's orchestrator. These currently compute the "as if" result without
+// persisting anything.
 
 /// `POST /api/remediations/:id/stage` — returns the updated `Remediation`.
 pub async fn stage_remediation(
@@ -41,9 +46,11 @@ pub async fn promote_remediation(
     claims: AuthClaims,
 ) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
     require_operator(&claims)?;
-    fixtures::promote_remediation(id).map(Json).ok_or_else(|| {
-        ApiError::not_found(format!("no valid promotion available for remediation {id}"))
-    })
+    crate::fixtures::promote_remediation(id)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::not_found(format!("no valid promotion available for remediation {id}"))
+        })
 }
 
 /// `POST /api/remediations/:id/rollback` — returns the updated `Remediation`.
@@ -53,13 +60,15 @@ pub async fn rollback_remediation(
     claims: AuthClaims,
 ) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
     require_operator(&claims)?;
-    fixtures::rollback_remediation(id).map(Json).ok_or_else(|| {
-        ApiError::not_found(format!("no valid rollback available for remediation {id}"))
-    })
+    crate::fixtures::rollback_remediation(id)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::not_found(format!("no valid rollback available for remediation {id}"))
+        })
 }
 
 fn advance(id: Uuid, to: State) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
-    fixtures::advance_remediation(id, to)
+    crate::fixtures::advance_remediation(id, to)
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("no remediation with id {id}")))
 }
