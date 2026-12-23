@@ -192,12 +192,14 @@ fn served(host: &ScopeEntry, snapshot: &Snapshot) -> Vec<Observation> {
         let server = snapshot.servers.get(&service.port)?;
         let library = (server.link_type == LinkType::Dynamic).then(|| "openssl".to_owned());
         // Nothing learned, so nothing to report.
-        (server.link_type != LinkType::Unknown).then(|| Observation {
+        let learned = server.link_type != LinkType::Unknown || server.key_in_hardware;
+        learned.then(|| Observation {
             kind: Some(Kind::Service(ObservedService {
                 key: Some(service_key(host.host_id, service.port, service.proto)),
                 link_type: v1::LinkType::from(server.link_type).into(),
                 tls_library: library,
                 tls_library_version: server.openssl_version.clone(),
+                key_in_hardware: server.key_in_hardware,
             })),
         })
     });
@@ -281,6 +283,7 @@ fn probe_services(scope: &VerifiedScope, current: &(dyn Fn() -> bool + Sync)) ->
                 link_type: v1::LinkType::from(LinkType::Unknown).into(),
                 tls_library: None,
                 tls_library_version: None,
+                key_in_hardware: false,
             })),
         });
         observations.extend(found.into_iter().map(|crypto| {

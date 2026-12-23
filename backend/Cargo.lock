@@ -1349,7 +1349,9 @@ name = "sentinella-control-plane"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "axum",
  "chrono",
+ "gateway",
  "prost",
  "sentinella-crypto",
  "sentinella-proto",
