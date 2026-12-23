@@ -441,6 +441,70 @@ mod tests {
         );
     }
 
+    #[sqlx::test(migrations = "../migrations")]
+    async fn record_finding_scores_a_finding_on_a_service(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        setup(&pool, host_id).await;
+
+        let svc_id = service_id(host_id, 443, Proto::Tcp);
+        store
+            .record(Discovery::Service(Service {
+                id: svc_id,
+                host_id,
+                port: 443,
+                proto: Proto::Tcp,
+                link_type: LinkType::Static,
+                tls_library: None,
+                tls_library_version: None,
+                key_in_hardware: false,
+            }))
+            .await
+            .unwrap();
+
+        let id = finding_id(
+            host_id,
+            Some(svc_id),
+            Primitive::Rsa,
+            Some("1024"),
+            Usage::Signature,
+            "svc.test:443",
+            HowFound::ActiveProbe,
+        );
+        let finding = Finding {
+            id,
+            host_id,
+            service_id: Some(svc_id),
+            primitive: Primitive::Rsa,
+            parameter: Some("1024".into()),
+            usage: Usage::Signature,
+            location: "svc.test:443".into(),
+            how_found: HowFound::ActiveProbe,
+            risk_level: None,
+            remediation_class: None,
+        };
+
+        store.record(Discovery::Finding(finding)).await.unwrap();
+
+        let row = sqlx::query!(
+            "SELECT risk_level, remediation_class FROM findings WHERE id = $1",
+            id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            row.risk_level.as_deref(),
+            Some("critical"),
+            "short RSA signature on a service must be scored, not left null"
+        );
+        assert!(
+            row.remediation_class.is_some(),
+            "a finding on a real service must get a remediation_class, not null"
+        );
+    }
+
     fn manifest_with(hosts: Vec<ScopeEntry>) -> ScopeManifest {
         ScopeManifest {
             version: 1,
