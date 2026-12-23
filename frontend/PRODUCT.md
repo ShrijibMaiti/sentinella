@@ -22,7 +22,7 @@ Sentinella finds the classical public-key cryptography running across an estate,
 
 ## Positioning
 
-It migrates crypto you didn't write. Discovery combines four methods (eBPF uprobes on libssl, active TLS probing, static scanning, dependency mapping) so one method's blind spot is covered by another. Remediation is honest about its limits: services fall into three classes, auto-fix (an LD_PRELOAD interposer for dynamically linked OpenSSL), proxy (a PQC-terminating proxy in front of the service), and plan-only (everything that cannot be fixed safely gets an owned plan item, never a pretend fix).
+It migrates crypto you didn't write. Discovery combines three methods (eBPF uprobes on libssl, active TLS probing, static scanning) so one method's blind spot is covered by another, and maps which services talk to which from what eBPF observes. Remediation is honest about its limits: services fall into three classes, auto-fix (an LD_PRELOAD interposer for dynamically linked OpenSSL), proxy (a PQC-terminating proxy in front of the service), and plan-only (everything that cannot be fixed safely gets an owned plan item, never a pretend fix).
 
 ## Operating Context
 

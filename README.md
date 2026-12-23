@@ -14,8 +14,8 @@ pretend fix.
 ![PQC](https://img.shields.io/badge/PQC-X25519MLKEM768%20%C2%B7%20ML--DSA--65-2eb88a)
 
 > **Status: in development.** Discovery, both remediations, the lifecycle with rollback, and the
-> signed scope are built and tested. The inventory, the ledger and the operator console are not
-> finished yet. See [Status](#status).
+> signed scope are built and tested. The operator console is built; the inventory store and the
+> ledger it reads from are not finished yet. See [Status](#status).
 
 ---
 
@@ -99,7 +99,7 @@ flowchart LR
 | Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes, other routes still serve fixtures, sign-in has test accounts only |
 | Inventory and CBOM (CycloneDX) export | 🚧 In development |
 | Signed, append-only ledger with inclusion proofs | 🚧 In development |
-| Operator console | 🚧 In development |
+| Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands, and the ledger view waits on ledger storage |
 | Automatic sorting into auto-fix, proxy or plan | 🚧 The rule is built and tested, and agents detect keys held in hardware; it runs on stored findings once the risk scorer lands |
 
 ## Repository
@@ -182,6 +182,9 @@ cd frontend
 npm ci
 npm run dev                      # http://localhost:5173, /api forwarded to the gateway on :3000
 ```
+
+The console is at http://localhost:5173/app. With `SENTINELLA_DEV_LOGINS=1` set on the control plane, sign in
+as `viewer`, `operator` or `admin`, each with the password `<name>-dev-pw`.
 
 ## Tests
 
