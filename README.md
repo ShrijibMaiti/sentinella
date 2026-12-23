@@ -96,9 +96,10 @@ flowchart LR
 | Control plane ↔ agent mTLS, post-quantum only | ✅ Built and tested |
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
 | Landing page | ✅ Built |
-| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes, other routes still serve fixtures, sign-in has test accounts only |
+| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read through a store interface that serves sample data until the inventory store implements it. Sign-in has test accounts only |
 | Inventory and CBOM (CycloneDX) export | 🚧 In development |
 | Signed, append-only ledger with inclusion proofs | 🚧 In development |
+| Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 In development; `/api/health` reports liveness only |
 | Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands, and the ledger view waits on ledger storage |
 | Automatic sorting into auto-fix, proxy or plan | 🚧 The rule is built and tested, and agents detect keys held in hardware; it runs on stored findings once the risk scorer lands |
 
