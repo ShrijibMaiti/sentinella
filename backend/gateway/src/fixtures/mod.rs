@@ -50,6 +50,7 @@ pub fn services() -> Vec<Service> {
             link_type: LinkType::Dynamic,
             tls_library: Some("openssl".into()),
             tls_library_version: Some("3.0.13".into()),
+            key_in_hardware: false,
         },
         Service {
             id: SVC_B_8443,
@@ -59,6 +60,7 @@ pub fn services() -> Vec<Service> {
             link_type: LinkType::Static,
             tls_library: Some("boringssl".into()),
             tls_library_version: None,
+            key_in_hardware: false,
         },
     ]
 }

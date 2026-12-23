@@ -36,8 +36,9 @@ pub enum Discovery {
 }
 
 /// Where accepted discoveries go. Agents rescan, so the same ID arrives again and must update
-/// the stored row. A service's link type, library and version are one observation: replace all
-/// three, or none if the new link type is unknown, as it is when only seen over the network.
+/// the stored row. A service's link type, library, version and `key_in_hardware` are one
+/// observation: replace all four, or none if it was only seen over the network, which leaves the
+/// link type unknown and `key_in_hardware` false.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Must return only once the discovery is safely stored: the agent then forgets it.
@@ -77,7 +78,9 @@ pub(crate) fn check(
         Kind::Service(observed) => {
             let link_type = observed.link_type().try_into()?;
             let (host_id, port, proto) = authorize(observed.key.ok_or("no service key")?)?;
-            let seen_from_inside = link_type != LinkType::Unknown || observed.tls_library.is_some();
+            let seen_from_inside = link_type != LinkType::Unknown
+                || observed.tls_library.is_some()
+                || observed.key_in_hardware;
             if seen_from_inside && host_id != agent.host_id {
                 return Err("only a host's own agent can see its TLS library".into());
             }
@@ -91,6 +94,7 @@ pub(crate) fn check(
                 link_type,
                 tls_library: observed.tls_library,
                 tls_library_version: observed.tls_library_version,
+                key_in_hardware: observed.key_in_hardware,
             }))
         }
         Kind::Finding(observed) => {
