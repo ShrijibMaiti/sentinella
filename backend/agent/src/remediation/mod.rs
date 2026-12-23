@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use self::interposer::Target;
 use self::proxy::{redirect, terminator, Brokered, Error, Keys, Policy, Proxy};
+use crate::discovery::processes::Snapshot;
 use crate::scope::replace_file;
 
 /// No listener can have this port, so strict rules pointing to it refuse everyone.
@@ -470,6 +471,15 @@ impl Remediator {
 
     /// Looks at the service without changing anything.
     async fn stage(&self, host: &ScopeEntry, port: u16, goal: &Goal) -> Result<Record, Error> {
+        // Never auto-fixed, whatever the command says: the key could not follow.
+        let snapshot = block_in_place(|| Snapshot::take(&Snapshot::default()))?;
+        if snapshot
+            .servers
+            .get(&port)
+            .is_some_and(|s| s.key_in_hardware)
+        {
+            return Err(format!("the key on port {port} is held in hardware: plan only").into());
+        }
         let loopback = Ipv4Addr::LOCALHOST.into();
         let addresses = std::iter::once(loopback).chain(host.addresses.iter().copied());
         let service = proxy::find(addresses.map(|ip| SocketAddr::new(ip, port))).await;
