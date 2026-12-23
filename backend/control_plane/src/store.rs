@@ -2,7 +2,7 @@
 
 use sentinella_types::finding::Finding;
 use sentinella_types::id::service_id;
-use sentinella_types::remediation::Protection;
+use sentinella_types::remediation::{Protection, RemediationClass};
 use sentinella_types::scope::ScopeManifest;
 use sentinella_types::service::{GraphEdge, Service};
 use sqlx::PgPool;
@@ -10,6 +10,7 @@ use tonic::async_trait;
 use uuid::Uuid;
 
 use crate::findings::{Discovery, Store};
+use crate::risk::scorer;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -118,10 +119,17 @@ impl PgStore {
     }
 
     async fn record_finding(&self, f: Finding) -> Result<(), Error> {
+        let service = match f.service_id {
+            Some(id) => self.load_service(id).await?,
+            None => None,
+        };
+        let (risk_level, _reason) = scorer::risk_level(&f);
+        let remediation_class = RemediationClass::for_finding(&f, service.as_ref());
+
         sqlx::query!(
             r#"
-            INSERT INTO findings (id, host_id, service_id, primitive, parameter, usage, location, how_found, last_seen)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+            INSERT INTO findings (id, host_id, service_id, primitive, parameter, usage, location, how_found, risk_level, remediation_class, last_seen)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
             ON CONFLICT (id) DO UPDATE SET
                 host_id = EXCLUDED.host_id,
                 service_id = EXCLUDED.service_id,
@@ -130,6 +138,8 @@ impl PgStore {
                 usage = EXCLUDED.usage,
                 location = EXCLUDED.location,
                 how_found = EXCLUDED.how_found,
+                risk_level = EXCLUDED.risk_level,
+                remediation_class = EXCLUDED.remediation_class,
                 last_seen = now()
             "#,
             f.id,
@@ -140,10 +150,86 @@ impl PgStore {
             f.usage.as_str(),
             f.location,
             f.how_found.as_str(),
+            risk_level.as_str(),
+            remediation_class.map(RemediationClass::as_str),
         )
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Loads a [`Service`] as last reported, for scoring a finding that references it.
+    async fn load_service(&self, id: Uuid) -> Result<Option<Service>, Error> {
+        let Some(row) = sqlx::query!(
+            r#"
+            SELECT id, host_id, port, proto, link_type, tls_library, tls_library_version, key_in_hardware
+            FROM services WHERE id = $1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(Service {
+            id: row.id,
+            host_id: row.host_id,
+            port: row.port as u16,
+            proto: row.proto.parse()?,
+            link_type: row.link_type.parse()?,
+            tls_library: row.tls_library,
+            tls_library_version: row.tls_library_version,
+            key_in_hardware: row.key_in_hardware,
+        }))
+    }
+
+    /// Scores every stored finding that has never been scored. Safe to run repeatedly;
+    /// a finding scored by `record_finding` at write time is left alone.
+    pub async fn backfill_scores(&self) -> Result<u64, Error> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, host_id, service_id, primitive, parameter, usage, location, how_found
+            FROM findings
+            WHERE risk_level IS NULL OR remediation_class IS NULL
+            "#
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut scored = 0u64;
+        for row in rows {
+            let finding = Finding {
+                id: row.id,
+                host_id: row.host_id,
+                service_id: row.service_id,
+                primitive: row.primitive.parse()?,
+                parameter: row.parameter,
+                usage: row.usage.parse()?,
+                location: row.location,
+                how_found: row.how_found.parse()?,
+                risk_level: None,
+                remediation_class: None,
+            };
+            let service = match finding.service_id {
+                Some(id) => self.load_service(id).await?,
+                None => None,
+            };
+            let (risk_level, _reason) = scorer::risk_level(&finding);
+            let remediation_class = RemediationClass::for_finding(&finding, service.as_ref());
+
+            sqlx::query!(
+                "UPDATE findings SET risk_level = $1, remediation_class = $2 WHERE id = $3",
+                risk_level.as_str(),
+                remediation_class.map(RemediationClass::as_str),
+                finding.id,
+            )
+            .execute(&self.pool)
+            .await?;
+            scored += 1;
+        }
+        Ok(scored)
     }
 
     async fn record_connection(&self, e: GraphEdge) -> Result<(), Error> {
