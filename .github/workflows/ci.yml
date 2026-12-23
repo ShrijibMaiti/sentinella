@@ -21,6 +21,20 @@ jobs:
       image: ubuntu:26.04
       # The proxy's tests create network namespaces, and the eBPF test loads a probe into the kernel.
       options: --privileged
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         shell: bash
@@ -30,6 +44,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
       SQLX_OFFLINE: "true"
+      # The service container shares the job container's docker network; "postgres" is its hostname.
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres
     steps:
       - name: Install packages
         working-directory: /

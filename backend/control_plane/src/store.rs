@@ -220,7 +220,6 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
-    #[ignore = "requires a live Postgres server; not available in CI"]
     async fn edge_without_service_upserts_to_one_row(pool: PgPool) {
         let store = PgStore::new(pool.clone());
         let host_id = Uuid::new_v4();
@@ -267,7 +266,6 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
-    #[ignore = "requires a live Postgres server; not available in CI"]
     async fn dynamic_openssl_then_probe_then_static(pool: PgPool) {
         let store = PgStore::new(pool.clone());
         let host_id = Uuid::new_v4();
@@ -378,7 +376,6 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
-    #[ignore = "requires a live Postgres server; not available in CI"]
     async fn seed_from_manifest_creates_hosts_and_every_service(pool: PgPool) {
         let store = PgStore::new(pool.clone());
         let host_id = Uuid::new_v4();
@@ -419,7 +416,6 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
-    #[ignore = "requires a live Postgres server; not available in CI"]
     async fn seed_from_manifest_does_not_overwrite_a_discovered_service(pool: PgPool) {
         let store = PgStore::new(pool.clone());
         let host_id = Uuid::new_v4();
@@ -464,7 +460,6 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../migrations")]
-    #[ignore = "requires a live Postgres server; not available in CI"]
     async fn seed_from_manifest_marks_a_dropped_host_out_of_scope(pool: PgPool) {
         let store = PgStore::new(pool.clone());
         let kept = Uuid::new_v4();
