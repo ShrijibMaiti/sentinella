@@ -16,6 +16,10 @@ path = "src/bin/scope.rs"
 name = "sentinella-remediate"
 path = "src/bin/remediate.rs"
 
+[[bin]]
+name = "sentinella-backfill"
+path = "src/bin/backfill.rs"
+
 [dependencies]
 aws-lc-rs = "1.20.0"
 axum = "0.8.9"
