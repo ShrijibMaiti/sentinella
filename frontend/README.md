@@ -1,6 +1,6 @@
 # Sentinella frontend
 
-The public landing page and, soon, the operator console. Spec: `sentinella-frontend.md`.
+The public landing page and the operator console (`/app`, lazy-loaded). Spec: `sentinella-frontend.md`.
 
 ```sh
 npm ci
