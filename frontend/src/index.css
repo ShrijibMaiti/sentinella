@@ -80,3 +80,27 @@
     animation: edge-flow 1.4s linear infinite;
   }
 }
+
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateY(-12px);
+  }
+}
+
+/* A wide table scrolls inside its node; on phones it says so, pinned to the left edge as it scrolls. */
+.scroll-table {
+  overflow-x: auto;
+}
+@media (width < 40rem) {
+  .scroll-table::before {
+    content: 'Scroll sideways for every column';
+    display: block;
+    position: sticky;
+    left: 0;
+    width: max-content;
+    margin-bottom: 0.5rem;
+    font: 11px/1.45 var(--font-mono);
+    color: var(--color-faint);
+  }
+}
