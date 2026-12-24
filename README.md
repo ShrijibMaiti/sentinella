@@ -103,6 +103,7 @@ flowchart LR
 | Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 In development; `/api/health` reports liveness only |
 | Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands, and the ledger view waits on ledger storage |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
+| Migration orchestrator (Temporal workflows that move each service through its lifecycle) | 🚧 In development; the workflow runs against a local Temporal server, but its steps don't act on agents yet |
 
 ## Repository
 
