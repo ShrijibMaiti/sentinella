@@ -1,27 +1,19 @@
 use std::collections::HashSet;
 use std::sync::RwLock;
 
-/// Tracks revoked token IDs (`jti`s) so a logged-out or rotated-away token can be
-/// rejected even though it has not yet expired.
-///
-/// This is deliberately a trait: the in-memory implementation below is a dev/
-/// bootstrap store that loses all state on restart. It gets swapped for a
-/// persistent, ledger- or database-backed store once that work lands, without
-/// touching any caller of this trait.
-pub trait RevocationStore: Send + Sync {
-    /// Marks a token ID as revoked. Idempotent: revoking an already-revoked
-    /// `jti` has no additional effect.
-    fn revoke(&self, jti: &str);
+use async_trait::async_trait;
+use sqlx::PgPool;
 
-    /// Returns true if this token ID has been revoked.
-    fn is_revoked(&self, jti: &str) -> bool;
+use super::store_error::AuthStoreError;
+
+/// Persistent or in-memory access-token revocation storage.
+#[async_trait]
+pub trait RevocationStore: Send + Sync {
+    async fn revoke(&self, jti: &str) -> Result<(), AuthStoreError>;
+    async fn is_revoked(&self, jti: &str) -> Result<bool, AuthStoreError>;
 }
 
-/// An in-memory, process-lifetime-only revocation store.
-///
-/// Not persisted and not shared across gateway instances. Suitable for
-/// standalone dev use and for the current single-process deployment; must be
-/// replaced before any multi-instance or restart-sensitive deployment.
+/// Process-local implementation for tests and explicitly enabled development.
 #[derive(Default)]
 pub struct InMemoryRevocationStore {
     revoked: RwLock<HashSet<String>>,
@@ -33,22 +25,65 @@ impl InMemoryRevocationStore {
     }
 }
 
+#[async_trait]
 impl RevocationStore for InMemoryRevocationStore {
-    fn revoke(&self, jti: &str) {
-        // A write-lock holder that panics mid-write would poison the lock for
-        // everyone after it; since revocation is a security control, fail
-        // loudly (panic) rather than silently treat every future check as
-        // "not revoked".
-        let mut revoked = self
-            .revoked
+    async fn revoke(&self, jti: &str) -> Result<(), AuthStoreError> {
+        self.revoked
             .write()
-            .expect("revocation store lock poisoned");
-        revoked.insert(jti.to_owned());
+            .expect("revocation store lock poisoned")
+            .insert(jti.to_owned());
+
+        Ok(())
     }
 
-    fn is_revoked(&self, jti: &str) -> bool {
-        let revoked = self.revoked.read().expect("revocation store lock poisoned");
-        revoked.contains(jti)
+    async fn is_revoked(&self, jti: &str) -> Result<bool, AuthStoreError> {
+        Ok(self
+            .revoked
+            .read()
+            .expect("revocation store lock poisoned")
+            .contains(jti))
+    }
+}
+
+/// PostgreSQL-backed access-token revocation storage.
+pub struct PgRevocationStore {
+    pool: PgPool,
+}
+
+impl PgRevocationStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl RevocationStore for PgRevocationStore {
+    async fn revoke(&self, jti: &str) -> Result<(), AuthStoreError> {
+        sqlx::query(
+            "INSERT INTO revoked_tokens (jti, revoked_at)
+             VALUES ($1, NOW())
+             ON CONFLICT (jti) DO NOTHING",
+        )
+        .bind(jti)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn is_revoked(&self, jti: &str) -> Result<bool, AuthStoreError> {
+        let revoked = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM revoked_tokens
+                WHERE jti = $1
+            )",
+        )
+        .bind(jti)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(revoked)
     }
 }
 
@@ -56,55 +91,53 @@ impl RevocationStore for InMemoryRevocationStore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn unrevoked_token_is_not_revoked() {
+    #[tokio::test]
+    async fn unrevoked_token_is_not_revoked() {
         let store = InMemoryRevocationStore::new();
-        assert!(!store.is_revoked("some-jti"));
+        assert!(!store.is_revoked("some-jti").await.unwrap());
     }
 
-    #[test]
-    fn revoked_token_is_reported_as_revoked() {
+    #[tokio::test]
+    async fn revoked_token_is_detected() {
         let store = InMemoryRevocationStore::new();
-        store.revoke("some-jti");
-        assert!(store.is_revoked("some-jti"));
+        store.revoke("some-jti").await.unwrap();
+        assert!(store.is_revoked("some-jti").await.unwrap());
     }
 
-    #[test]
-    fn revoking_is_idempotent() {
+    #[tokio::test]
+    async fn revocation_is_idempotent() {
         let store = InMemoryRevocationStore::new();
-        store.revoke("some-jti");
-        store.revoke("some-jti");
-        assert!(store.is_revoked("some-jti"));
+        store.revoke("some-jti").await.unwrap();
+        store.revoke("some-jti").await.unwrap();
+        assert!(store.is_revoked("some-jti").await.unwrap());
     }
 
-    #[test]
-    fn revoking_one_jti_does_not_affect_another() {
+    #[tokio::test]
+    async fn different_tokens_are_independent() {
         let store = InMemoryRevocationStore::new();
-        store.revoke("jti-a");
-        assert!(store.is_revoked("jti-a"));
-        assert!(!store.is_revoked("jti-b"));
+        store.revoke("jti-a").await.unwrap();
+        assert!(store.is_revoked("jti-a").await.unwrap());
+        assert!(!store.is_revoked("jti-b").await.unwrap());
     }
 
-    #[test]
-    fn store_is_shared_correctly_across_threads() {
-        use std::sync::Arc;
-        use std::thread;
+    #[tokio::test]
+    async fn concurrent_revocations_are_safe() {
+        let store = std::sync::Arc::new(InMemoryRevocationStore::new());
+        let mut tasks = Vec::new();
 
-        let store: Arc<dyn RevocationStore> = Arc::new(InMemoryRevocationStore::new());
-
-        let mut handles = Vec::new();
-        for i in 0..8 {
-            let store = Arc::clone(&store);
-            handles.push(thread::spawn(move || {
-                store.revoke(&format!("jti-{i}"));
+        for i in 0..10 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                store.revoke(&format!("jti-{i}")).await.unwrap();
             }));
         }
-        for handle in handles {
-            handle.join().unwrap();
+
+        for task in tasks {
+            task.await.unwrap();
         }
 
-        for i in 0..8 {
-            assert!(store.is_revoked(&format!("jti-{i}")));
+        for i in 0..10 {
+            assert!(store.is_revoked(&format!("jti-{i}")).await.unwrap());
         }
     }
 }

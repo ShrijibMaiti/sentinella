@@ -425,7 +425,8 @@ async fn in_a_namespace() {
     // The control plane watches too. That "other" has no agent does not keep it from this one.
     let handshakes = broadcast::Sender::new(4096);
     let mut watched = handshakes.subscribe();
-    tokio::spawn(Arc::new(agents).watch(handshakes));
+    let (watcher_shutdown_tx, watcher_shutdown_rx) = watch::channel(false);
+    let watcher = tokio::spawn(Arc::new(agents).watch(handshakes, watcher_shutdown_rx));
     hears_of_a_handshake(&mut watched, &clients).await;
 
     // It crashes again. No one gets a downgrade out of that, and a restart repairs it.
@@ -486,6 +487,10 @@ async fn in_a_namespace() {
     until(|| std::fs::read_to_string(&file).unwrap() == "[]").await;
     assert_eq!(clients.see(classical()).await, seen(X25519, "legacy"));
     drop(agent);
+
+    // Stop the control-plane watcher gracefully.
+    let _ = watcher_shutdown_tx.send(true);
+    watcher.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
