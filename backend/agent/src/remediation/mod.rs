@@ -154,25 +154,46 @@ impl Remediator {
     /// An expired scope allows nothing new, but undoes nothing either: otherwise keeping the
     /// agent from its control plane for long enough would be a way to downgrade a service.
     pub async fn run(&self) -> io::Result<()> {
+        self.run_until_shutdown(None).await
+    }
+
+    /// Runs until shutdown, finishing the current reconciliation pass first.
+    pub async fn run_until_shutdown(
+        &self,
+        mut shutdown: Option<watch::Receiver<bool>>,
+    ) -> io::Result<()> {
         let mut scopes = self.scopes.clone();
         let mut migrations = self.migrations.lock().await;
+
         for record in self.read()? {
-            let proxy = None;
-            migrations.insert(record.port(), Migration { record, proxy });
+            migrations.insert(
+                record.port(),
+                Migration {
+                    record,
+                    proxy: None,
+                },
+            );
         }
+
         loop {
             self.withdraw(&mut migrations).await;
+
             let mut reports = vec![];
             for (port, migration) in migrations.iter_mut() {
                 let problem = self.look_after(migration).await.err();
                 if let Some(error) = &problem {
                     error!(port, %error, "clients may not get what the state promises");
                 }
-                let problem = problem.map(|e| e.to_string());
-                reports.extend(self.report(&migration.record, problem));
+                reports.extend(self.report(&migration.record, problem.map(|e| e.to_string())));
             }
+
             self.reports.send_replace(reports);
             drop(migrations);
+
+            if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Ok(());
+            }
+
             tokio::select! {
                 changed = scopes.changed() => {
                     if changed.is_err() {
@@ -181,11 +202,21 @@ impl Remediator {
                 }
                 () = self.commanded.notified() => {}
                 () = sleep(REFRESH) => {}
+                () = async {
+                    match shutdown.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Ok(());
+                }
             }
+
             migrations = self.migrations.lock().await;
         }
     }
-
     /// Puts right what is not as it should be, such as rules that other software has flushed, or a
     /// proxy that is not running since a restart. An error says what clients may get instead.
     async fn look_after(&self, migration: &mut Migration) -> Result<(), Error> {

@@ -9,6 +9,7 @@ use sentinella_proto::v1::control_plane_server::{ControlPlane, ControlPlaneServe
 use sentinella_proto::v1::{Ack, Observation, ScopeRequest, SignedScope};
 use sentinella_types::scope::ScopeEntry;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
@@ -30,7 +31,6 @@ fn caller<'a, T>(scope: &'a VerifiedScope, request: &Request<T>) -> Option<&'a S
 
 #[tonic::async_trait]
 impl ControlPlane for Service {
-    /// Bad observations are counted and logged, not fatal: one of them must not block the rest.
     async fn push_findings(
         &self,
         request: Request<Streaming<Observation>>,
@@ -63,8 +63,6 @@ impl ControlPlane for Service {
         Ok(Response::new(ack))
     }
 
-    /// Doubles as the agent heartbeat. Any agent with a valid certificate gets the current
-    /// scope, including one whose host was removed: that is how it learns to stop.
     async fn fetch_scope(
         &self,
         request: Request<ScopeRequest>,
@@ -81,18 +79,25 @@ impl ControlPlane for Service {
     }
 }
 
-/// Serves until the process ends. Clients must present a certificate issued by `ca`.
+/// Serves until the shutdown signal is received.
+/// Clients must present a certificate issued by `ca`.
 pub async fn serve(
     listener: TcpListener,
     ca: Certificate,
     identity: Identity,
     authorizer: Arc<Authorizer>,
     store: Arc<dyn Store>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), tonic::transport::Error> {
     install_pqc_only();
+
     Server::builder()
         .tls_config(ServerTlsConfig::new().identity(identity).client_ca_root(ca))?
         .add_service(ControlPlaneServer::new(Service { authorizer, store }))
-        .serve_with_incoming(TcpIncoming::from(listener))
+        .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
+            if !*shutdown.borrow() {
+                let _ = shutdown.changed().await;
+            }
+        })
         .await
 }

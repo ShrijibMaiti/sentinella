@@ -18,6 +18,10 @@ pasetors = { version = "0.9.0", default-features = false, features = ["std", "v4
 subtle = "2.6.1"
 axum-extra = { version = "0.10", features = ["cookie"] }
 time = "0.3"
+sentinella-telemetry = { path = "../shared/telemetry" }
+tracing = "0.1.45"
+tower-http = { version = "0.7.1", features = ["trace"] }
+
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"

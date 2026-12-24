@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["shared/types", "shared/proto", "crypto", "control_plane", "agent", "gateway"]
+members = ["shared/types", "shared/proto", "shared/telemetry", "crypto", "control_plane", "agent", "gateway"]
 
 [workspace.package]
 version = "0.1.0"
