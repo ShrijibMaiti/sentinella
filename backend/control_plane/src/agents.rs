@@ -13,7 +13,7 @@ use sentinella_types::event::{HandshakeEvent, HandshakeFailure};
 use sentinella_types::id::service_id;
 use sentinella_types::scope::ScopeEntry;
 use sentinella_types::service::Proto;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use tokio_stream::{Stream, StreamExt};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::authorizer::Authorizer;
 use crate::findings::{check_length, MAX_NAME};
+use gateway::monitor::HandshakeMonitor;
 
 /// Staging makes several connections to a service that may be slow.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
@@ -111,13 +112,34 @@ impl Agents {
         }))
     }
 
-    /// Sends the handshakes of all hosts in scope to `events`, until dropped. Those made while there
-    /// is no connection to their agent are lost. Never finishes, unless the scope has no hosts.
-    pub async fn watch(self: Arc<Self>, events: broadcast::Sender<HandshakeEvent>) {
+    /// Sends the handshakes of all hosts in scope to `events`, until shutdown.
+    /// Sends the handshakes of all hosts in scope to `events`, until shutdown.
+    pub async fn watch(
+        self: Arc<Self>,
+        events: broadcast::Sender<HandshakeEvent>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        self.watch_with_monitor(events, Arc::new(HandshakeMonitor::new()), shutdown)
+            .await;
+    }
+
+    pub async fn watch_with_monitor(
+        self: Arc<Self>,
+        events: broadcast::Sender<HandshakeEvent>,
+        monitor: Arc<HandshakeMonitor>,
+        shutdown: watch::Receiver<bool>,
+    ) {
         let mut hosts = JoinSet::new();
+
         for host in &self.authorizer.scope().manifest().hosts {
-            hosts.spawn(self.clone().watch_host(host.clone(), events.clone()));
+            hosts.spawn(self.clone().watch_host(
+                host.clone(),
+                events.clone(),
+                monitor.clone(),
+                shutdown.clone(),
+            ));
         }
+
         hosts.join_all().await;
     }
 
@@ -125,18 +147,35 @@ impl Agents {
         self: Arc<Self>,
         host: ScopeEntry,
         events: broadcast::Sender<HandshakeEvent>,
+        monitor: Arc<HandshakeMonitor>,
+        mut shutdown: watch::Receiver<bool>,
     ) {
         let agent = &host.fqdn;
-        // Not every host in scope has an agent, so this is not worth repeating.
         let mut warned = false;
+
         loop {
-            let error = match self.handshakes(host.host_id).await {
+            if *shutdown.borrow() {
+                return;
+            }
+
+            let result = tokio::select! {
+                _ = shutdown.changed() => return,
+                result = self.handshakes(host.host_id) => result,
+            };
+
+            let error = match result {
                 Ok(handshakes) => {
                     info!(agent, "watching handshakes");
                     warned = false;
                     let mut handshakes = pin!(handshakes);
+
                     loop {
-                        match handshakes.next().await {
+                        let item = tokio::select! {
+                            _ = shutdown.changed() => return,
+                            item = handshakes.next() => item,
+                        };
+
+                        match item {
                             Some(Ok(event)) => {
                                 match event.failure {
                                     Some(HandshakeFailure::Service) => {
@@ -144,7 +183,7 @@ impl Agents {
                                     }
                                     _ => debug!(agent, ?event, "handshake"),
                                 }
-                                // No one may be listening.
+
                                 let _ = events.send(event);
                             }
                             Some(Err(error)) => break error,
@@ -154,12 +193,37 @@ impl Agents {
                 }
                 Err(error) => error,
             };
-            match warned {
-                false => warn!(agent, %error, "cannot watch handshakes, will keep trying"),
-                true => debug!(agent, %error, "still cannot watch handshakes"),
+
+            // The Agent reports its exact broadcast lag count using DATA_LOSS.
+            // Ordinary disconnects must not be counted as dropped handshake events.
+            if error.code() == tonic::Code::DataLoss {
+                if let Some(count) = reported_dropped_events(&error) {
+                    monitor.record_dropped(count);
+                    warn!(agent, count, "upstream handshake events were dropped");
+                } else {
+                    warn!(agent, %error, "agent reported DATA_LOSS with an unrecognized message");
+                }
             }
+
+            match warned {
+                false => warn!(
+                    agent,
+                    %error,
+                    "cannot watch handshakes, will keep trying"
+                ),
+                true => debug!(
+                    agent,
+                    %error,
+                    "still cannot watch handshakes"
+                ),
+            }
+
             warned = true;
-            tokio::time::sleep(RETRY).await;
+
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(RETRY) => {}
+            }
         }
     }
 
@@ -219,4 +283,47 @@ fn check(host: &ScopeEntry, event: v1::HandshakeEvent) -> Result<HandshakeEvent,
         latency_us: event.latency_us,
         failure,
     })
+}
+
+/// Extracts the exact event-loss count reported by the Agent stream.
+fn reported_dropped_events(status: &Status) -> Option<u64> {
+    if status.code() != tonic::Code::DataLoss {
+        return None;
+    }
+
+    status
+        .message()
+        .strip_prefix("agent dropped ")
+        .and_then(|message| message.strip_suffix(" handshake events"))
+        .and_then(|count| count.parse::<u64>().ok())
+}
+
+#[cfg(test)]
+mod monitor_loss_tests {
+    use super::reported_dropped_events;
+    use tonic::Status;
+
+    #[test]
+    fn extracts_agent_reported_loss_count() {
+        let status = Status::data_loss("agent dropped 17 handshake events");
+        assert_eq!(reported_dropped_events(&status), Some(17));
+    }
+
+    #[test]
+    fn rejects_ordinary_disconnects() {
+        let status = Status::unavailable("connection closed");
+        assert_eq!(reported_dropped_events(&status), None);
+    }
+
+    #[test]
+    fn rejects_unrecognized_data_loss_messages() {
+        let status = Status::data_loss("stream data lost");
+        assert_eq!(reported_dropped_events(&status), None);
+    }
+
+    #[test]
+    fn rejects_malformed_loss_counts() {
+        let status = Status::data_loss("agent dropped many handshake events");
+        assert_eq!(reported_dropped_events(&status), None);
+    }
 }

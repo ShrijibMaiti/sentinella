@@ -17,15 +17,19 @@ name = "sentinella-remediate"
 path = "src/bin/remediate.rs"
 
 [dependencies]
+tower-http = { version = "0.7.1", features = ["trace"] }
+axum = "0.8.9"
+gateway = { path = "../gateway" }
 aws-lc-rs = "1.20.0"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
 prost = "0.14.6"
 sentinella-crypto = { version = "0.1.0", path = "../crypto" }
 sentinella-proto = { version = "0.1.0", path = "../shared/proto" }
 sentinella-types = { version = "0.1.0", path = "../shared/types" }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-stream = "0.1.19"
 tonic = { version = "0.14.11", features = ["tls-aws-lc"] }
 tracing = "0.1.45"
+sentinella-telemetry = { path = "../shared/telemetry" }
 tracing-subscriber = "0.3.24"
 uuid = "1.29.3"
