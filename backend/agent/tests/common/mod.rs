@@ -124,6 +124,7 @@ impl Identity {
 pub struct Agent {
     remediator: Arc<Remediator>,
     runtime: Option<Runtime>,
+    _shutdown: watch::Sender<bool>,
     pub port: u16,
 }
 
@@ -150,12 +151,14 @@ impl Agent {
         let listener = runtime.spawn(TcpListener::bind(("127.0.0.1", port)));
         let listener = listener.await.unwrap().unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (shutdown, shutdown_rx) = watch::channel(false);
         let serving = server::serve(
             listener,
             ca.certificate(),
             identity,
             "control-plane.test".to_owned(),
             remediator.clone(),
+            shutdown_rx,
         );
         let running = remediator.clone();
         runtime.spawn(async move { running.run().await.unwrap() });
@@ -163,6 +166,7 @@ impl Agent {
         Self {
             remediator,
             runtime: Some(runtime),
+            _shutdown: shutdown,
             port,
         }
     }

@@ -62,13 +62,27 @@ fn serve(ca: &Ca, signed: SignedScope, listener: TcpListener) -> Arc<MemoryStore
     let scope = verify(signed);
     let authorizer = Arc::new(Authorizer::new(scope));
     let store = Arc::new(MemoryStore::default());
-    tokio::spawn(grpc::serve(
-        listener,
-        ca.certificate(),
-        ca.issue("localhost"),
-        authorizer,
-        store.clone(),
-    ));
+
+    let certificate = ca.certificate();
+    let identity = ca.issue("localhost");
+    let server_store = store.clone();
+
+    let (shutdown, shutdown_rx) = watch::channel(false);
+
+    tokio::spawn(async move {
+        let _shutdown = shutdown;
+
+        let _ = grpc::serve(
+            listener,
+            certificate,
+            identity,
+            authorizer,
+            server_store,
+            shutdown_rx,
+        )
+        .await;
+    });
+
     store
 }
 
