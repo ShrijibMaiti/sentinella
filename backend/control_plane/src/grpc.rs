@@ -31,6 +31,7 @@ fn caller<'a, T>(scope: &'a VerifiedScope, request: &Request<T>) -> Option<&'a S
 
 #[tonic::async_trait]
 impl ControlPlane for Service {
+    /// Bad observations are counted and logged, not fatal: one of them must not block the rest.
     async fn push_findings(
         &self,
         request: Request<Streaming<Observation>>,
@@ -63,6 +64,8 @@ impl ControlPlane for Service {
         Ok(Response::new(ack))
     }
 
+    /// Doubles as the agent heartbeat. Any agent with a valid certificate gets the current
+    /// scope, including one whose host was removed: that is how it learns to stop.
     async fn fetch_scope(
         &self,
         request: Request<ScopeRequest>,

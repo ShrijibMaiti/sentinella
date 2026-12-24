@@ -113,7 +113,6 @@ impl Agents {
     }
 
     /// Sends the handshakes of all hosts in scope to `events`, until shutdown.
-    /// Sends the handshakes of all hosts in scope to `events`, until shutdown.
     pub async fn watch(
         self: Arc<Self>,
         events: broadcast::Sender<HandshakeEvent>,
@@ -151,6 +150,7 @@ impl Agents {
         mut shutdown: watch::Receiver<bool>,
     ) {
         let agent = &host.fqdn;
+        // Not every host in scope has an agent, so this is not worth repeating.
         let mut warned = false;
 
         loop {
@@ -184,6 +184,7 @@ impl Agents {
                                     _ => debug!(agent, ?event, "handshake"),
                                 }
 
+                                // No one may be listening.
                                 let _ = events.send(event);
                             }
                             Some(Err(error)) => break error,
@@ -325,5 +326,67 @@ mod monitor_loss_tests {
     fn rejects_malformed_loss_counts() {
         let status = Status::data_loss("agent dropped many handshake events");
         assert_eq!(reported_dropped_events(&status), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sentinella_types::scope::ScopeService;
+
+    #[test]
+    fn passes_on_only_handshakes_of_the_agents_own_services() {
+        let host = ScopeEntry {
+            host_id: Uuid::from_u128(1),
+            fqdn: "agent.test".into(),
+            subnet: None,
+            addresses: vec![],
+            services: vec![ScopeService {
+                port: 8443,
+                proto: Proto::Tcp,
+            }],
+            scan_paths: vec![],
+        };
+        let event = |host: u128, port: u32, proto: v1::Proto| v1::HandshakeEvent {
+            service: Some(v1::ServiceKey {
+                host_id: Uuid::from_u128(host).to_string(),
+                port,
+                proto: proto.into(),
+            }),
+            at: Some(std::time::SystemTime::now().into()),
+            success: true,
+            group: Some("X25519MLKEM768".into()),
+            sigalg: None,
+            latency_us: 900,
+            failure: None,
+        };
+        let passed = check(&host, event(1, 8443, v1::Proto::Tcp)).unwrap();
+        assert_eq!(
+            passed.service_id,
+            service_id(host.host_id, 8443, Proto::Tcp)
+        );
+
+        let failed_without_reason = v1::HandshakeEvent {
+            success: false,
+            ..event(1, 8443, v1::Proto::Tcp)
+        };
+        let succeeded_with_reason = v1::HandshakeEvent {
+            failure: Some(v1::HandshakeFailure::Refused.into()),
+            ..event(1, 8443, v1::Proto::Tcp)
+        };
+        let timeless = v1::HandshakeEvent {
+            at: None,
+            ..event(1, 8443, v1::Proto::Tcp)
+        };
+        for refused in [
+            event(2, 8443, v1::Proto::Tcp),
+            event(1, 22, v1::Proto::Tcp),
+            event(1, 8443, v1::Proto::Udp),
+            failed_without_reason,
+            succeeded_with_reason,
+            timeless,
+        ] {
+            assert!(check(&host, refused.clone()).is_err(), "{refused:?}");
+        }
     }
 }
