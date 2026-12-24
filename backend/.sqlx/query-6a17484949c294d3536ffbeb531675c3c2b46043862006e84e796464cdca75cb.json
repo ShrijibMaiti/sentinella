@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT in_scope FROM hosts WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "in_scope",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "hosts",
+            "name": "in_scope"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6a17484949c294d3536ffbeb531675c3c2b46043862006e84e796464cdca75cb"
+}

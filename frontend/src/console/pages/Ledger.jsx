@@ -1,0 +1,139 @@
+import { BookLock, HeartPulse } from 'lucide-react'
+import { serviceRows } from '../../lib/estate.js'
+import { ago, latency, percent } from '../../lib/format.js'
+import { summarize } from '../../lib/handshakes.js'
+import { useEstate, useHealth, useLedger } from '../data.js'
+import { useLive } from '../live.jsx'
+import { Empty, Loaded, Node, PageHead, QueryError, Skeleton, Well } from '../ui.jsx'
+
+const STREAM = { live: 'connected', connecting: 'connecting', reconnecting: 'reconnecting', paused: 'paused by you', 'signed-out': 'signed out' }
+
+const uptime = (s) => (s < 3600 ? `${Math.floor(s / 60)} min` : s < 86_400 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : `${Math.floor(s / 86_400)} days`)
+
+function Term({ term, children }) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded bg-well px-2.5 py-2 font-mono text-xs">
+      <dt className="text-faint">{term}</dt>
+      <dd className="truncate text-ink tabular-nums">{children}</dd>
+    </div>
+  )
+}
+
+function HealthPanel() {
+  const health = useHealth()
+  const estate = useEstate()
+  const { events, status, lastEventAt } = useLive()
+  const s = summarize(events)
+  const names = Object.fromEntries(serviceRows(estate.data).map((r) => [r.id, r.name]))
+  const byService = Object.entries(Object.groupBy(events, (e) => e.service_id))
+    .map(([id, list]) => ({ id, ...summarize(list), last: list.at(-1).at }))
+    .sort((a, b) => b.total - a.total)
+
+  return (
+    <Node icon={HeartPulse} title="Health" aside="handshakes over the last 5 minutes" bodyClassName="space-y-4 p-4">
+      <dl className="grid gap-1.5 sm:grid-cols-2">
+        {health.isPending ? (
+          <Skeleton rows={2} className="sm:col-span-2" />
+        ) : health.isError ? (
+          <QueryError error={health.error} onRetry={() => health.refetch()} className="sm:col-span-2" />
+        ) : (
+          <>
+            <Term term="Gateway">
+              {health.data.status} · v{health.data.version}
+            </Term>
+            <Term term="Up for">{uptime(health.data.uptime_seconds)}</Term>
+          </>
+        )}
+        <Term term="Live stream">{STREAM[status]}</Term>
+        <Term term="Last handshake">{lastEventAt ? ago(lastEventAt) : 'none in 5 min'}</Term>
+        <Term term="Succeeded">{percent(s.successRate)}</Term>
+        <Term term="Latency p50 / p95">
+          {latency(s.p50)} / {latency(s.p95)}
+        </Term>
+        <Term term="Refused by policy">{s.failures.refused}</Term>
+        <Term term="Failed: client · service">
+          {s.failures.client} · {s.failures.service}
+        </Term>
+      </dl>
+      {byService.length ? (
+        <div className="scroll-table">
+          <table className="w-full font-mono text-xs whitespace-nowrap">
+            <caption className="sr-only">Handshakes per service over the last five minutes</caption>
+            <thead className="text-left text-[11px] text-faint">
+              <tr className="border-b border-line">
+                {['Service', 'Handshakes', 'Succeeded', 'Hybrid', 'p95', 'Last'].map((h) => (
+                  <th key={h} scope="col" className="px-3 py-2 font-normal">
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {byService.map((row) => (
+                <tr key={row.id} className="border-b border-line last:border-0">
+                  <th scope="row" className="px-3 py-2 text-left font-normal text-ink">{names[row.id] ?? row.id}</th>
+                  <td className="px-3 py-2 text-ink tabular-nums">{row.total}</td>
+                  <td className="px-3 py-2 text-ink tabular-nums">{percent(row.successRate)}</td>
+                  <td className="px-3 py-2 text-ink tabular-nums">{percent(row.total ? row.counts.hybrid / row.total : null)}</td>
+                  <td className="px-3 py-2 text-ink tabular-nums">{latency(row.p95)}</td>
+                  <td className="px-3 py-2 text-muted">{ago(row.last)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <Empty title="No handshakes in the last five minutes">Per-service health fills in as agents report handshakes on the services they watch.</Empty>
+      )}
+    </Node>
+  )
+}
+
+function LedgerTimeline() {
+  const ledger = useLedger()
+  if (ledger.error?.status === 501) {
+    return (
+      <Node icon={BookLock} title="Ledger" aside="in development" bodyClassName="space-y-2 p-4">
+        <p className="max-w-[44rem] text-sm leading-relaxed text-muted">
+          Every stage, promotion and rollback will be recorded here as a signed, append-only entry you can check against the signed tree head.
+          The gateway does not serve entries yet: <span className="text-ink">{ledger.error.message}</span>.
+        </p>
+      </Node>
+    )
+  }
+  return (
+    <Node icon={BookLock} title="Ledger" bodyClassName="p-3">
+      <Loaded query={ledger} rows={4}>
+        {(page) =>
+          page.items?.length ? (
+            <ol className="space-y-1.5">
+              {page.items.map((entry) => (
+                <li key={entry.id}>
+                  <Well>
+                    <span className="text-faint tabular-nums">#{entry.leaf_index}</span>
+                    <span className="truncate">{entry.remediation_id}</span>
+                    <span className="ml-auto text-faint">{ago(entry.recorded_at)}</span>
+                  </Well>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <Empty title="No entries yet">Every stage, promotion and rollback is recorded here and signed.</Empty>
+          )
+        }
+      </Loaded>
+    </Node>
+  )
+}
+
+export default function Ledger() {
+  return (
+    <>
+      <PageHead title="Ledger" />
+      <div className="grid grid-cols-1 gap-4 p-4 md:p-6 xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
+        <HealthPanel />
+        <LedgerTimeline />
+      </div>
+    </>
+  )
+}

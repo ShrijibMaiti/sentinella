@@ -2,20 +2,42 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
+use gateway::auth::credentials::{CredentialStore, StaticCredentialStore};
+use gateway::auth::refresh_store::InMemoryRefreshTokenStore;
+use gateway::auth::revocation::InMemoryRevocationStore;
+use gateway::auth::roles::Role;
+use gateway::auth::service::TokenService;
+use gateway::monitor::HandshakeMonitor;
+use gateway::store::InMemoryEstateStore;
+use gateway::AllowedOrigin;
 use sentinella_control_plane::{
-    agents::Agents, authorizer::Authorizer, config::Config, findings::LogStore, grpc,
+    agents::Agents, authorizer::Authorizer, config::Config, grpc, store::PgStore,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
-use tracing::info;
-
-use gateway::auth::credentials::{CredentialStore, StaticCredentialStore};
-use gateway::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
-use gateway::auth::revocation::{InMemoryRevocationStore, RevocationStore};
-use gateway::auth::service::TokenService;
-use gateway::store::{EstateStore, InMemoryEstateStore};
-use gateway::AllowedOrigin;
+use tokio::task::JoinSet;
 use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
+
+const USAGE: &str = "usage: sentinella-control-plane <config-dir> <agent-addr> <console-addr> <console-origin>
+  config-dir      holds ca.pem, cert.pem, key.pem, scope.pub, scope.signed and gateway.key
+  agent-addr      where agents connect (gRPC over mTLS), e.g. 127.0.0.1:7443
+  console-addr    where the console API listens, e.g. 127.0.0.1:3000
+  console-origin  the Origin browsers send from the console, e.g. http://localhost:5173
+Set SENTINELLA_DEV_LOGINS=1 to accept the gateway's built-in test accounts. Never do so beyond your own machine.";
+
+struct NoLogins;
+
+#[async_trait::async_trait]
+impl CredentialStore for NoLogins {
+    async fn authenticate(
+        &self,
+        _username: &str,
+        _password: &str,
+    ) -> Result<Option<(String, Role)>, gateway::auth::store_error::AuthStoreError> {
+        Ok(None)
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -23,12 +45,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     gateway::routes::health::initialize_process_start();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [dir, listen] = args.as_slice() else {
-        return Err(
-            "usage: sentinella-control-plane <config-dir> <listen-addr> \
-             (config-dir holds ca.pem, cert.pem, key.pem, scope.pub and scope.signed)"
-                .into(),
-        );
+    let [dir, agent_addr, console_addr, origin] = args.as_slice() else {
+        return Err(USAGE.into());
     };
 
     let Config {
@@ -37,127 +55,140 @@ async fn main() -> Result<(), Box<dyn Error>> {
         identity,
     } = Config::load(Path::new(dir))?;
 
-    // Control Plane gRPC listener.
-    let listener = TcpListener::bind(listen).await?;
-    let manifest = scope.manifest();
+    let key = Path::new(dir).join("gateway.key");
+    let tokens = TokenService::load_from_file(&key)
+        .map_err(|_| format!("{}: must hold exactly 32 random bytes", key.display()))?;
 
+    let agent_listener = TcpListener::bind(agent_addr).await?;
+    let console_listener = TcpListener::bind(console_addr).await?;
+
+    let manifest = scope.manifest();
     info!(
-        addr = %listener.local_addr()?,
+        agents = %agent_listener.local_addr()?,
+        console = %console_listener.local_addr()?,
         scope_version = manifest.version,
         hosts = manifest.hosts.len(),
         expires_at = %manifest.expires_at,
         "control plane ready"
     );
 
-    // Gateway HTTP listener.
-    let gateway_addr =
-        std::env::var("GATEWAY_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
-    let gateway_listener = TcpListener::bind(&gateway_addr).await?;
+    let database_url = std::env::var("DATABASE_URL")
+        .map_err(|_| "DATABASE_URL must be set (e.g. postgres://user:pass@localhost/sentinella)")?;
+    let pool = sqlx::PgPool::connect(&database_url).await?;
+    sqlx::migrate!("../migrations").run(&pool).await?;
 
-    info!(
-        addr = %gateway_listener.local_addr()?,
-        "gateway ready"
-    );
+    let store = Arc::new(PgStore::new(pool));
+    store
+        .seed_from_manifest(manifest)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    // Gateway authentication.
-    let token_service = Arc::new(
-        TokenService::load_from_file(".dev/gateway-v4-local.key")
-            .unwrap_or_else(|error| panic!("Gateway token key is missing or invalid: {error:?}")),
-    );
-
-    let revocation_store: Arc<dyn RevocationStore> = Arc::new(InMemoryRevocationStore::new());
-
-    let refresh_token_store: Arc<dyn RefreshTokenStore> =
-        Arc::new(InMemoryRefreshTokenStore::new());
-
-    let allowed_origin = AllowedOrigin(
-        std::env::var("GATEWAY_ALLOWED_ORIGIN")
-            .unwrap_or_else(|_| format!("http://{gateway_addr}")),
-    );
-
-    let credential_store: Arc<dyn CredentialStore> = Arc::new(StaticCredentialStore::new());
-
-    let estate_store: Arc<dyn EstateStore> = Arc::new(InMemoryEstateStore::new());
-
-    // One channel feeds both the agent watcher and Gateway monitor.
-    let (handshakes, _) = broadcast::channel(4096);
-
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    let handshake_monitor = Arc::new(gateway::monitor::HandshakeMonitor::new());
-
-    let gateway_app = gateway::router_with_monitor(gateway::RouterConfig {
-        handshakes: handshakes.clone(),
-        token_service,
-        revocation_store,
-        refresh_token_store,
-        allowed_origin,
-        credential_store,
-        estate_store,
-        handshake_monitor: handshake_monitor.clone(),
-    })
-    .layer(TraceLayer::new_for_http());
-
-    // Gateway HTTP server shares the Control Plane shutdown signal.
-    let mut gateway_shutdown_rx = shutdown_rx.clone();
-
-    let gateway_server =
-        axum::serve(gateway_listener, gateway_app).with_graceful_shutdown(async move {
-            while !*gateway_shutdown_rx.borrow() {
-                if gateway_shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
-
-    let gateway_task = tokio::spawn(async move { gateway_server.await });
-
-    // Agent handshake events flow into the same channel used by Gateway.
     let authorizer = Arc::new(Authorizer::new(scope));
     let agents = Agents::new(authorizer.clone(), ca.clone(), identity.clone());
 
+    // Whatever needs every handshake, such as the live stream and the health monitor, subscribes here.
+    let (handshakes, _) = broadcast::channel(4096);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let monitor = Arc::new(HandshakeMonitor::new());
+
     let watcher = tokio::spawn(Arc::new(agents).watch_with_monitor(
-        handshakes,
-        handshake_monitor,
+        handshakes.clone(),
+        monitor.clone(),
         shutdown_rx.clone(),
     ));
 
-    let server = grpc::serve(
-        listener,
-        ca,
-        identity,
-        authorizer,
-        Arc::new(LogStore),
-        shutdown_rx,
-    );
-
-    tokio::pin!(server);
-
-    let result: Result<(), Box<dyn Error>> = tokio::select! {
-        result = &mut server => {
-            result.map_err(Into::into)
+    // shortcut: no operator store yet (Sneha's auth, waiting on the Postgres schema), so the console
+    // accepts nobody unless test accounts are switched on. Replace NoLogins once that store exists.
+    let logins: Arc<dyn CredentialStore> = match std::env::var("SENTINELLA_DEV_LOGINS").as_deref() {
+        Ok("1") => {
+            warn!("SENTINELLA_DEV_LOGINS=1: the console accepts the public test accounts");
+            Arc::new(StaticCredentialStore::new())
         }
-
-        signal = tokio::signal::ctrl_c() => {
-            match signal {
-                Ok(()) => {
-                    info!("Shutdown signal received.");
-                    let _ = shutdown_tx.send(true);
-                    server.await.map_err(Into::into)
-                }
-                Err(error) => Err(Box::new(error)),
-            }
-        }
+        _ => Arc::new(NoLogins),
     };
 
-    // Stop both servers and the reconnecting agent watcher.
+    // shortcut: sessions live in memory, so a restart signs everyone out; and the estate is the
+    // gateway's fixtures until the inventory store implements EstateStore.
+    let console = gateway::router_with_monitor(gateway::RouterConfig {
+        handshakes,
+        token_service: Arc::new(tokens),
+        revocation_store: Arc::new(InMemoryRevocationStore::new()),
+        refresh_token_store: Arc::new(InMemoryRefreshTokenStore::new()),
+        allowed_origin: AllowedOrigin(origin.clone()),
+        credential_store: logins,
+        estate_store: Arc::new(InMemoryEstateStore::new()),
+        handshake_monitor: monitor,
+    })
+    .layer(TraceLayer::new_for_http());
+
+    let mut servers = JoinSet::new();
+
+    let grpc_shutdown = shutdown_rx.clone();
+    servers.spawn(async move {
+        grpc::serve(
+            agent_listener,
+            ca,
+            identity,
+            authorizer,
+            store,
+            grpc_shutdown,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    });
+
+    servers.spawn(async move {
+        let mut shutdown = shutdown_rx;
+        axum::serve(console_listener, console)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+            .map_err(|error| error.to_string())
+    });
+
+    // Either server stopping stops the process, rather than leaving half a control plane running.
+    let mut server_error = None;
+
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => {
+            if let Err(error) = signal {
+                server_error = Some(error.to_string());
+            }
+        }
+        result = servers.join_next() => {
+            match result {
+                Some(Ok(Err(error))) => server_error = Some(error),
+                Some(Err(error)) => server_error = Some(error.to_string()),
+                _ => {}
+            }
+        }
+    }
+
     let _ = shutdown_tx.send(true);
 
-    let _ = gateway_task.await;
-    let _ = watcher.await;
+    while let Some(result) = servers.join_next().await {
+        match result {
+            Ok(Err(error)) => {
+                if server_error.is_none() {
+                    server_error = Some(error);
+                }
+            }
+            Err(error) => {
+                if server_error.is_none() {
+                    server_error = Some(error.to_string());
+                }
+            }
+            Ok(Ok(())) => {}
+        }
+    }
 
+    watcher.await?;
     sentinella_telemetry::shutdown()?;
 
-    result?;
+    if let Some(error) = server_error {
+        return Err(error.into());
+    }
+
     Ok(())
 }

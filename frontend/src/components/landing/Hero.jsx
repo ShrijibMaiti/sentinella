@@ -9,7 +9,7 @@ const STAGES = [
     id: 'discover',
     icon: Radar,
     name: 'Discover',
-    text: "Four methods find the crypto in use, including in binaries you didn't build.",
+    text: "Three methods find the crypto in use, including in binaries you didn't build.",
     nodes: ['discover'],
   },
   {

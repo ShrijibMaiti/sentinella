@@ -320,6 +320,7 @@ async fn control_plane_rejects_reports_outside_the_scope() {
             link_type: link.into(),
             tls_library: None,
             tls_library_version: None,
+            key_in_hardware: false,
         })),
     };
     let connection = |host: u128, from: Option<ServiceKey>, to: &str| ObservedConnection {
@@ -341,6 +342,14 @@ async fn control_plane_rejects_reports_outside_the_scope() {
             problem: Some("é".repeat(5000)),
         })),
     };
+    // Only a host's own agent can see the PKCS#11 module, and it decides that a service is planned.
+    let in_hardware = |host| {
+        let mut observed = service(host, v1::LinkType::Unknown);
+        if let Some(Kind::Service(s)) = &mut observed.kind {
+            s.key_in_hardware = true;
+        }
+        observed
+    };
     let id = HOST.to_string();
     use v1::HowFound::{ActiveProbe, Ebpf, StaticScan, Unspecified};
 
@@ -354,6 +363,7 @@ async fn control_plane_rejects_reports_outside_the_scope() {
         connected(connection(1, None, "127.0.0.1:443")),
         connected(connection(1, None, "[2001:db8::1]:443")),
         protection(1, 443, v1::State::Hybrid, &id),
+        in_hardware(1),
     ];
     let mut mismatched = finding(1, Some(443), ActiveProbe, "x");
     if let Some(Kind::Finding(f)) = &mut mismatched.kind {
@@ -384,16 +394,21 @@ async fn control_plane_rejects_reports_outside_the_scope() {
         protection(1, 444, v1::State::Hybrid, &id),
         protection(1, 443, v1::State::Unspecified, &id),
         protection(1, 443, v1::State::Hybrid, "x"),
+        in_hardware(2),
         Observation { kind: None },
     ];
     let all: Vec<_> = good.iter().chain(&bad).cloned().collect();
     let ack = push_findings(&mut connect_as("agent.test"), &all)
         .await
         .unwrap();
-    assert_eq!((ack.accepted, ack.rejected), (9, 22));
+    assert_eq!((ack.accepted, ack.rejected), (10, 23));
     assert!(matches!(
         &store.0.lock().unwrap()[8],
         Discovery::Protection(p) if p.problem == Some("é".repeat(1000))
+    ));
+    assert!(matches!(
+        &store.0.lock().unwrap()[9],
+        Discovery::Service(s) if s.key_in_hardware && s.host_id == HOST
     ));
     let edges: Vec<_> = store.0.lock().unwrap()[5..8]
         .iter()
@@ -418,5 +433,77 @@ async fn control_plane_rejects_reports_outside_the_scope() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::PermissionDenied);
-    assert_eq!(store.0.lock().unwrap().len(), 9);
+    assert_eq!(store.0.lock().unwrap().len(), 10);
+}
+
+/// The agent checks every command against its own copy of the scope, whatever the control plane
+/// let through. All of these are refused before anything on the host is looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_refuses_commands_outside_its_scope() {
+    let (ca, dir) = (Ca::new(), tempfile::tempdir().unwrap());
+    let signed = sign(&scope_key(), 1, 1);
+    let (_, own) = ca.issue_with_der("agent.test");
+    let (_, stranger) = ca.issue_with_der("stranger.test");
+    let command = |host: u128, port: u32, proto: v1::Proto| v1::RemediationCmd {
+        remediation_id: Uuid::from_u128(9).to_string(),
+        service: Some(ServiceKey {
+            host_id: Uuid::from_u128(host).to_string(),
+            port,
+            proto: proto.into(),
+        }),
+        class: v1::RemediationClass::Proxy.into(),
+        from: v1::State::Discovered.into(),
+        to: v1::State::Staged.into(),
+        non_downgradable: false,
+    };
+    let refusals = [
+        (
+            own.clone(),
+            Some(&signed),
+            command(1, 22, v1::Proto::Tcp),
+            "service is not in scope",
+        ),
+        (
+            own.clone(),
+            Some(&signed),
+            command(2, 1, v1::Proto::Tcp),
+            "another host",
+        ),
+        (
+            own.clone(),
+            Some(&signed),
+            command(1, 1, v1::Proto::Udp),
+            "only TCP",
+        ),
+        (
+            own.clone(),
+            Some(&signed),
+            command(1, 70_000, v1::Proto::Tcp),
+            "no such port",
+        ),
+        (
+            own.clone(),
+            None,
+            command(1, 1, v1::Proto::Tcp),
+            "no scope yet",
+        ),
+        (
+            stranger,
+            Some(&signed),
+            command(1, 1, v1::Proto::Tcp),
+            "not in scope",
+        ),
+    ];
+    for (certificate, scope, command, why) in refusals {
+        let (_scopes, receiver) = watch::channel(scope.cloned().map(verify));
+        let remediator = Remediator::new(dir.path().into(), certificate, receiver);
+        let refused = remediator.execute(command.clone()).await.unwrap_err();
+        assert_eq!(refused.code(), Code::PermissionDenied, "{command:?}");
+        assert!(refused.message().contains(why), "{}", refused.message());
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "nothing was written"
+    );
 }

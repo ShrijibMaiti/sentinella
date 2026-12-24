@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO findings (id, host_id, service_id, primitive, parameter, usage, location, how_found, risk_level, remediation_class, last_seen)\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())\n            ON CONFLICT (id) DO UPDATE SET\n                host_id = EXCLUDED.host_id,\n                service_id = EXCLUDED.service_id,\n                primitive = EXCLUDED.primitive,\n                parameter = EXCLUDED.parameter,\n                usage = EXCLUDED.usage,\n                location = EXCLUDED.location,\n                how_found = EXCLUDED.how_found,\n                risk_level = EXCLUDED.risk_level,\n                remediation_class = EXCLUDED.remediation_class,\n                last_seen = now()\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "31909e853550ef5f9128fe763cc6b791490ab9babdedf6fe4d716680f5af9281"
+}
