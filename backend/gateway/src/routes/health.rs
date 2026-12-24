@@ -109,14 +109,23 @@ pub async fn health_check(
     let metrics = handshake_monitor.snapshot();
     let (status, service_breaches) = evaluate_health(&metrics);
 
-    let authenticated = headers
+    // Fail closed: invalid tokens and revocation-store errors must not
+    // expose protected breach details.
+    let authenticated = if let Some(token) = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
-        .and_then(|token| token_service.verify(token).ok())
-        .filter(|claims| !revocation_store.is_revoked(&claims.jti))
-        .is_some();
+    {
+        match token_service.verify(token) {
+            Ok(claims) => {
+                matches!(revocation_store.is_revoked(&claims.jti).await, Ok(false))
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
 
     Json(HealthResponse {
         status,

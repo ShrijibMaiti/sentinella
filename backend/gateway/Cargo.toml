@@ -3,6 +3,10 @@ name = "gateway"
 version = "0.1.0"
 edition.workspace = true
 
+[[bin]]
+name = "sentinella-operator"
+path = "src/bin/operator.rs"
+
 [dependencies]
 sentinella-types = { path = "../shared/types" }
 axum = "0.8.9"
@@ -21,6 +25,10 @@ time = "0.3"
 sentinella-telemetry = { path = "../shared/telemetry" }
 tracing = "0.1.45"
 tower-http = { version = "0.7.1", features = ["trace"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono"] }
+argon2 = "0.5.3"
+rand = "0.8.8"
+async-trait = "0.1.92"
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
