@@ -2432,6 +2432,7 @@ dependencies = [
  "sentinella-crypto",
  "sentinella-proto",
  "sentinella-types",
+ "serde",
  "sqlx",
  "temporalio-client",
  "temporalio-common",

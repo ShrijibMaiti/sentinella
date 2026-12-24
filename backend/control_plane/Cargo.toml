@@ -51,3 +51,4 @@ temporalio-workflow = "=1.4.0"
 temporalio-common = "=1.4.0"
 anyhow = "1"
 futures = "0.3"
+serde = { version = "1", features = ["derive"] }
