@@ -20,6 +20,14 @@ path = "src/bin/remediate.rs"
 name = "sentinella-backfill"
 path = "src/bin/backfill.rs"
 
+[[bin]]
+name = "sentinella-orchestrator-worker"
+path = "src/bin/orchestrator_worker.rs"
+
+[[bin]]
+name = "sentinella-orchestrator-start"
+path = "src/bin/orchestrator_start.rs"
+
 [dependencies]
 aws-lc-rs = "1.20.0"
 axum = "0.8.9"
@@ -36,3 +44,11 @@ tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
 uuid = { version = "1.29.3", features = ["v4"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "macros", "migrate"] }
+temporalio-sdk = "=1.4.0"
+temporalio-client = "=1.4.0"
+temporalio-macros = "=1.4.0"
+temporalio-workflow = "=1.4.0"
+temporalio-common = "=1.4.0"
+anyhow = "1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
