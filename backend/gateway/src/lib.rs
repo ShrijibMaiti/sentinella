@@ -909,7 +909,7 @@ mod tests {
 
         let (token, _) = service.issue("test-user", &Role::Viewer).unwrap();
         let jti = service.verify(&token).unwrap().jti;
-        store.revoke(&jti);
+        store.revoke(&jti).await.unwrap();
 
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
 
@@ -1057,7 +1057,7 @@ mod tests {
         let claims = token_service.verify(&token).unwrap();
 
         let revocation_store = Arc::new(InMemoryRevocationStore::new());
-        revocation_store.revoke(&claims.jti);
+        revocation_store.revoke(&claims.jti).await.unwrap();
 
         let (status, value) =
             health_request_with_auth(Some(&token), token_service, revocation_store).await;
