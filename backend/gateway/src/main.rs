@@ -1,3 +1,4 @@
+
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -6,9 +7,18 @@ use tokio::sync::broadcast;
 use gateway::auth::credentials::{CredentialStore, StaticCredentialStore};
 use gateway::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
 use gateway::auth::revocation::{InMemoryRevocationStore, RevocationStore};
+use gateway::auth::roles::Role;
 use gateway::auth::service::TokenService;
 use gateway::store::{EstateStore, InMemoryEstateStore};
 use gateway::AllowedOrigin;
+
+struct NoLogins;
+
+impl CredentialStore for NoLogins {
+    fn authenticate(&self, _username: &str, _password: &str) -> Option<(String, Role)> {
+        None
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -49,7 +59,14 @@ async fn main() {
             .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string()),
     );
 
-    let credential_store: Arc<dyn CredentialStore> = Arc::new(StaticCredentialStore::new());
+    let credential_store: Arc<dyn CredentialStore> =
+        match std::env::var("SENTINELLA_DEV_LOGINS").as_deref() {
+            Ok("1") => {
+                eprintln!("WARNING: development test accounts are enabled.");
+                Arc::new(StaticCredentialStore::new())
+            }
+            _ => Arc::new(NoLogins),
+        };
 
     let estate_store: Arc<dyn EstateStore> = Arc::new(InMemoryEstateStore::new());
 

@@ -1,6 +1,6 @@
 #![expect(
     dead_code,
-    reason = "auth, the ledger, and the auth gate on /api/stream are not wired up yet"
+    reason = "some API handlers are not yet used by the current runtime"
 )]
 
 pub mod routes {
@@ -17,9 +17,9 @@ pub mod routes {
 }
 
 pub mod auth;
-
 pub mod errors;
 pub mod fixtures;
+pub mod ledger_store;
 pub mod sse;
 pub mod store;
 
@@ -35,20 +35,31 @@ use crate::auth::credentials::CredentialStore;
 use crate::auth::refresh_store::RefreshTokenStore;
 use crate::auth::revocation::RevocationStore;
 use crate::auth::service::TokenService;
+use crate::ledger_store::LedgerStore;
 use crate::store::EstateStore;
 
-/// Wraps the configured Origin the gateway accepts on cookie-mutating auth
-/// routes (`/api/auth/refresh`, `/api/auth/logout`). Distinct newtype so it
-/// can't be confused with any other `Arc<String>` in request extensions.
+/// Wraps the configured Origin accepted on cookie-mutating auth routes.
 #[derive(Debug, Clone)]
 pub struct AllowedOrigin(pub String);
+
 use sentinella_types::event::HandshakeEvent;
 use tokio::sync::broadcast;
 
-/// Builds the gateway's router. `handshakes` is the shared channel of validated handshake
-/// events — created and owned by whoever embeds this router (the control plane, in
-/// production; a throwaway channel that nothing publishes to, for standalone dev use).
-/// Each `/api/stream` client subscribes to it independently via `.subscribe()`.
+/// Configuration required to build the gateway router.
+pub struct RouterConfig {
+    pub handshakes: broadcast::Sender<HandshakeEvent>,
+    pub migration_events: sse::MigrationPublisher,
+    pub token_service: Arc<TokenService>,
+    pub revocation_store: Arc<dyn RevocationStore>,
+    pub refresh_token_store: Arc<dyn RefreshTokenStore>,
+    pub allowed_origin: AllowedOrigin,
+    pub credential_store: Arc<dyn CredentialStore>,
+    pub estate_store: Arc<dyn EstateStore>,
+    pub ledger_store: Arc<dyn LedgerStore>,
+    pub ledger_public_key: Arc<String>,
+}
+
+/// Builds the gateway router with default empty ledger data.
 pub fn router(
     handshakes: broadcast::Sender<HandshakeEvent>,
     token_service: Arc<TokenService>,
@@ -58,6 +69,37 @@ pub fn router(
     credential_store: Arc<dyn CredentialStore>,
     estate_store: Arc<dyn EstateStore>,
 ) -> Router {
+    let (migration_events, _migration_rx) = broadcast::channel(4096);
+
+    router_with_ledger(RouterConfig {
+        handshakes,
+        migration_events,
+        token_service,
+        revocation_store,
+        refresh_token_store,
+        allowed_origin,
+        credential_store,
+        estate_store,
+        ledger_store: Arc::new(crate::ledger_store::EmptyLedgerStore),
+        ledger_public_key: Arc::new(String::new()),
+    })
+}
+
+/// Builds the gateway router with the supplied ledger implementation.
+pub fn router_with_ledger(config: RouterConfig) -> Router {
+    let RouterConfig {
+        handshakes,
+        migration_events,
+        token_service,
+        revocation_store,
+        refresh_token_store,
+        allowed_origin,
+        credential_store,
+        estate_store,
+        ledger_store,
+        ledger_public_key,
+    } = config;
+
     Router::new()
         // Estate
         .route("/api/estate", get(routes::estate::get_estate))
@@ -97,6 +139,10 @@ pub fn router(
         // Ledger
         .route("/api/ledger", get(routes::ledger::get_ledger))
         .route(
+            "/api/ledger/public-key",
+            get(routes::ledger::get_ledger_public_key),
+        )
+        .route(
             "/api/ledger/{id}/proof",
             get(routes::ledger::get_ledger_proof),
         )
@@ -107,17 +153,20 @@ pub fn router(
         // Health and SSE
         .route("/api/health", get(routes::health::health_check))
         .route("/api/stream", get(sse::event_stream))
+        .route("/api/migrations/stream", get(sse::migration_event_stream))
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(handshakes)
+        .layer(Extension(migration_events))
         .layer(Extension(token_service))
         .layer(Extension(revocation_store))
         .layer(Extension(refresh_token_store))
         .layer(Extension(allowed_origin))
         .layer(Extension(credential_store))
         .layer(Extension(estate_store))
+        .layer(Extension(ledger_store))
+        .layer(Extension(ledger_public_key))
 }
-
 async fn fallback() -> impl axum::response::IntoResponse {
     errors::ApiError::not_found("no such route")
 }
@@ -129,7 +178,6 @@ async fn method_not_allowed() -> impl axum::response::IntoResponse {
         "method not allowed",
     )
 }
-
 #[cfg(test)]
 mod tests {
     use super::router;
@@ -364,11 +412,21 @@ mod tests {
 
             let (status, body) = request(method.clone(), uri, "{}").await;
 
-            assert_ne!(
-                status,
-                StatusCode::NOT_FOUND,
-                "{method} {uri} was not registered"
-            );
+            if uri == "/api/ledger" {
+                // The route is registered, but the default EmptyLedgerStore
+                // intentionally returns NOT_FOUND when the ledger is empty.
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{method} {uri} should report an empty ledger"
+                );
+            } else {
+                assert_ne!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{method} {uri} was not registered"
+                );
+            }
 
             assert_ne!(
                 status,
@@ -756,14 +814,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(refresh_after_logout.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn ledger_returns_not_implemented_until_signed_storage_is_connected() {
-        let (status, body) = request(Method::GET, "/api/ledger", "").await;
-
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert!(body.contains(r#""error""#));
     }
 
     #[tokio::test]
