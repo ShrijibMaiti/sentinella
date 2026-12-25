@@ -96,10 +96,14 @@ impl LedgerService {
         self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records one event and returns its index, once it is stored and covered by a new signed
-    /// tree head. If storing fails, nothing changes.
-    pub async fn append(&self, event: &MigrationEvent) -> Result<u64, BoxError> {
+    /// Records one event as entry `id` and returns its index, once it is stored and covered by a
+    /// new signed tree head. If storing fails, nothing changes. An `id` already recorded is not
+    /// recorded again.
+    pub async fn append(&self, id: Uuid, event: &MigrationEvent) -> Result<u64, BoxError> {
         let _appending = self.appending.lock().await;
+        if let Some(&index) = self.ledger().by_id.get(&id) {
+            return Ok(index as u64);
+        }
         let leaf = serde_json::to_vec(event)?;
 
         // shortcut: copies every leaf hash per append, which is nothing at this scale; sign
@@ -111,7 +115,6 @@ impl LedgerService {
         tree.append(&leaf);
         let head = sign(&tree, &self.key)?;
 
-        let id = Uuid::new_v4();
         // Postgres keeps microseconds; trim now so the time served matches the time stored.
         let recorded_at = Utc::now().trunc_subsecs(6);
         sqlx::query(
@@ -204,6 +207,9 @@ mod tests {
             service_id: Uuid::new_v4(),
             from: State::Discovered,
             to,
+            non_downgradable: false,
+            actor: "sneha".into(),
+            success: true,
             at: Utc::now(),
         }
     }
@@ -258,8 +264,18 @@ mod tests {
             event(State::PqcPreferred),
         ];
         for (i, event) in events.iter().enumerate() {
-            assert_eq!(ledger.append(event).await.unwrap(), i as u64);
+            assert_eq!(
+                ledger.append(Uuid::new_v4(), event).await.unwrap(),
+                i as u64
+            );
         }
+
+        let again = ledger.page(None).unwrap().items[1].clone();
+        assert_eq!(
+            ledger.append(again.id, &events[1]).await.unwrap(),
+            1,
+            "recorded once"
+        );
 
         let page = ledger.page(None).unwrap();
         assert_eq!(page.tree_head.tree_size, 3);
@@ -292,8 +308,14 @@ mod tests {
     #[sqlx::test(migrations = "../migrations")]
     async fn the_ledger_survives_a_restart(pool: PgPool) {
         let before = LedgerService::open(pool.clone(), key()).await.unwrap();
-        before.append(&event(State::Staged)).await.unwrap();
-        before.append(&event(State::Hybrid)).await.unwrap();
+        before
+            .append(Uuid::new_v4(), &event(State::Staged))
+            .await
+            .unwrap();
+        before
+            .append(Uuid::new_v4(), &event(State::Hybrid))
+            .await
+            .unwrap();
         let page_before = before.page(None).unwrap();
 
         let after = LedgerService::open(pool, key()).await.unwrap();
@@ -311,7 +333,10 @@ mod tests {
     async fn pages_hold_fifty_entries_and_point_at_the_next(pool: PgPool) {
         let ledger = LedgerService::open(pool, key()).await.unwrap();
         for _ in 0..51 {
-            ledger.append(&event(State::Staged)).await.unwrap();
+            ledger
+                .append(Uuid::new_v4(), &event(State::Staged))
+                .await
+                .unwrap();
         }
 
         let first = ledger.page(None).unwrap();
@@ -328,7 +353,10 @@ mod tests {
     #[sqlx::test(migrations = "../migrations")]
     async fn stored_entries_cannot_be_changed_or_removed(pool: PgPool) {
         let ledger = LedgerService::open(pool.clone(), key()).await.unwrap();
-        ledger.append(&event(State::Staged)).await.unwrap();
+        ledger
+            .append(Uuid::new_v4(), &event(State::Staged))
+            .await
+            .unwrap();
 
         for statement in [
             "UPDATE ledger_entries SET leaf = '\\x00'",

@@ -422,8 +422,14 @@ impl Remediator {
         if current != goal.from && current != goal.to {
             return Err(format!("the service is {current}, not {}", goal.from).into());
         }
+        // Allowing classical clients again is a command of its own, never a side effect.
         let strict = existing.is_some_and(|m| m.record.non_downgradable);
-        if strict && !goal.non_downgradable && goal.to >= current {
+        if strict && goal.to < current {
+            return Err(
+                "the service is non-downgradable: allow classical clients before going back".into(),
+            );
+        }
+        if strict && !goal.non_downgradable && goal.to > current {
             return Err("the service is non-downgradable, which this command would undo".into());
         }
         if goal.to == State::Discovered {

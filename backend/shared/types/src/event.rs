@@ -33,12 +33,20 @@ pub struct HandshakeEvent {
     pub failure: Option<HandshakeFailure>,
 }
 
-/// SSE event `migration.state_changed`. A rollback has `to` earlier than `from`.
+/// SSE event `migration.state_changed`, and each entry of the ledger: one command that an agent
+/// answered. A rollback has `to` earlier than `from`; a command that failed, or only changed
+/// `non_downgradable`, has them the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationEvent {
     pub remediation_id: Uuid,
     pub service_id: Uuid,
     pub from: State,
+    /// Where the agent left the service, also if the command failed.
     pub to: State,
+    /// The setting after the command.
+    pub non_downgradable: bool,
+    /// The operator, from their verified access token.
+    pub actor: String,
+    pub success: bool,
     pub at: DateTime<Utc>,
 }

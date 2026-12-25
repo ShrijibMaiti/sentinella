@@ -18,8 +18,10 @@ const CLASSES = [
 /** Sends one step to the gateway and shows the state it answers with. Nothing changes on screen before that. */
 function useStep(remediation) {
   const queryClient = useQueryClient()
+  const previous = LIFECYCLE[LIFECYCLE.indexOf(remediation.state) - 1]
   return useMutation({
-    mutationFn: (action) => api(`/api/remediations/${remediation.id}/${action}`, { method: 'POST' }),
+    mutationFn: (action) =>
+      api(`/api/remediations/${remediation.id}/${action}`, { method: 'POST', body: action === 'rollback' ? { to: previous } : undefined }),
     onSuccess: (confirmed) =>
       queryClient.setQueryData(['/api/remediations'], (page) => page && { ...page, items: page.items.map((r) => (r.id === confirmed.id ? confirmed : r)) }),
   })

@@ -1,9 +1,12 @@
 //! Postgres implementation of [`crate::findings::Store`].
 
+use chrono::{DateTime, Utc};
+use sentinella_types::event::MigrationEvent;
 use sentinella_types::finding::Finding;
 use sentinella_types::id::service_id;
-use sentinella_types::remediation::{Protection, RemediationClass};
+use sentinella_types::remediation::{Protection, Remediation, RemediationClass};
 use sentinella_types::scope::ScopeManifest;
+use sentinella_types::service::Proto;
 use sentinella_types::service::{GraphEdge, Service};
 use sqlx::PgPool;
 use tonic::async_trait;
@@ -18,9 +21,104 @@ pub struct PgStore {
     pool: PgPool,
 }
 
+/// An open remediation, with what an agent needs to carry out a command for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub remediation: Remediation,
+    pub host_id: Uuid,
+    pub port: u16,
+    pub proto: Proto,
+    pub non_downgradable: bool,
+}
+
+type TargetRow = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    DateTime<Utc>,
+    Uuid,
+    i32,
+    String,
+    bool,
+);
+
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    pub async fn target(&self, remediation_id: Uuid) -> Result<Option<Target>, Error> {
+        let row: Option<TargetRow> = sqlx::query_as(
+            "SELECT r.id, r.service_id, r.class, r.state, r.updated_at, s.host_id, s.port, s.proto,
+                    COALESCE(p.non_downgradable, false)
+             FROM remediations r
+             JOIN services s ON s.id = r.service_id
+             LEFT JOIN policy p ON p.service_id = r.service_id
+             WHERE r.id = $1 AND r.closed_at IS NULL",
+        )
+        .bind(remediation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((id, service_id, class, state, updated_at, host_id, port, proto, strict)) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Target {
+            remediation: Remediation {
+                id,
+                service_id,
+                class: class.parse()?,
+                state: state.parse()?,
+                updated_at,
+                closed_at: None,
+            },
+            host_id,
+            port: port.try_into()?,
+            proto: proto.parse()?,
+            non_downgradable: strict,
+        }))
+    }
+
+    /// The service's open remediation, if it has one.
+    pub async fn open_remediation(&self, service_id: Uuid) -> Result<Option<Uuid>, Error> {
+        let query = "SELECT id FROM remediations WHERE service_id = $1 AND closed_at IS NULL";
+        let id = sqlx::query_scalar(query).bind(service_id);
+        Ok(id.fetch_optional(&self.pool).await?)
+    }
+
+    /// After an agent answered a command: where it left the service, and the service's policy if
+    /// the command changed it. Safe to repeat.
+    pub async fn record_command(
+        &self,
+        event: &MigrationEvent,
+        policy_changed: bool,
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE remediations SET state = $2, updated_at = $3 WHERE id = $1")
+            .bind(event.remediation_id)
+            .bind(event.to.as_str())
+            .bind(event.at)
+            .execute(&mut *tx)
+            .await?;
+        if policy_changed {
+            sqlx::query(
+                "INSERT INTO policy (service_id, non_downgradable, set_by, set_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (service_id) DO UPDATE SET
+                     non_downgradable = EXCLUDED.non_downgradable,
+                     set_by = EXCLUDED.set_by,
+                     set_at = EXCLUDED.set_at",
+            )
+            .bind(event.service_id)
+            .bind(event.non_downgradable)
+            .bind(&event.actor)
+            .bind(event.at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Seeds `hosts` and `services` from a verified scope manifest, so that every
