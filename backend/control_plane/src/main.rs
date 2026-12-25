@@ -3,10 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use gateway::auth::credentials::{CredentialStore, StaticCredentialStore};
-use gateway::auth::refresh_store::InMemoryRefreshTokenStore;
-use gateway::auth::revocation::InMemoryRevocationStore;
-use gateway::auth::roles::Role;
+use gateway::auth::credentials::{CredentialStore, PgCredentialStore, StaticCredentialStore};
+use gateway::auth::refresh_store::PgRefreshTokenStore;
+use gateway::auth::revocation::PgRevocationStore;
 use gateway::auth::service::TokenService;
 use gateway::monitor::HandshakeMonitor;
 use gateway::store::InMemoryEstateStore;
@@ -27,20 +26,8 @@ const USAGE: &str = "usage: sentinella-control-plane <config-dir> <agent-addr> <
   agent-addr      where agents connect (gRPC over mTLS), e.g. 127.0.0.1:7443
   console-addr    where the console API listens, e.g. 127.0.0.1:3000
   console-origin  the Origin browsers send from the console, e.g. http://localhost:5173
-Set SENTINELLA_DEV_LOGINS=1 to accept the gateway's built-in test accounts. Never do so beyond your own machine.";
-
-struct NoLogins;
-
-#[async_trait::async_trait]
-impl CredentialStore for NoLogins {
-    async fn authenticate(
-        &self,
-        _username: &str,
-        _password: &str,
-    ) -> Result<Option<(String, Role)>, gateway::auth::store_error::AuthStoreError> {
-        Ok(None)
-    }
-}
+Operators sign in with the passwords that sentinella-operator gives them. Set SENTINELLA_DEV_LOGINS=1 to
+accept the gateway's built-in test accounts instead. Never do so beyond your own machine.";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -102,7 +89,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .await
             .map_err(|e| e.to_string())?,
     );
-    let store = Arc::new(PgStore::new(pool));
+    let store = Arc::new(PgStore::new(pool.clone()));
     store
         .seed_from_manifest(manifest)
         .await
@@ -125,23 +112,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Migration events go out on the console's stream.
     let (migration_events, _migration_rx) = broadcast::channel(4096);
 
-    // The console accepts nobody unless development test accounts are enabled.
     let logins: Arc<dyn CredentialStore> = match std::env::var("SENTINELLA_DEV_LOGINS").as_deref() {
         Ok("1") => {
             warn!("SENTINELLA_DEV_LOGINS=1: the console accepts the public test accounts");
             Arc::new(StaticCredentialStore::new())
         }
-        _ => Arc::new(NoLogins),
+        _ => {
+            let no_one: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM operators)")
+                .fetch_one(&pool)
+                .await?;
+            if no_one {
+                warn!("no operators yet, so no one can sign in: add one with sentinella-operator");
+            }
+            Arc::new(PgCredentialStore::new(pool.clone()))
+        }
     };
 
-    // shortcut: sessions live in memory, so a restart signs everyone out; and the estate is the
-    // gateway's fixtures until the inventory store implements EstateStore.
+    // shortcut: the estate is the gateway's fixtures until the inventory store implements EstateStore.
     let console = gateway::router_with_ledger(gateway::RouterConfig {
         handshakes,
         migration_events,
         token_service: Arc::new(tokens),
-        revocation_store: Arc::new(InMemoryRevocationStore::new()),
-        refresh_token_store: Arc::new(InMemoryRefreshTokenStore::new()),
+        revocation_store: Arc::new(PgRevocationStore::new(pool.clone())),
+        refresh_token_store: Arc::new(PgRefreshTokenStore::new(pool.clone())),
         allowed_origin: AllowedOrigin(origin.clone()),
         credential_store: logins,
         estate_store: Arc::new(InMemoryEstateStore::new()),

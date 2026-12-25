@@ -3,7 +3,10 @@
 //! its clients.
 //!
 //! Loading takes one restart of the service. From then on it follows a file, so that every further
-//! step, and going back, applies to the next connection without one.
+//! step, and going back, applies to the next connection without one. It reports each handshake it
+//! has a policy for in another file, which `events::Relay` follows.
+
+pub mod events;
 
 use std::ffi::CString;
 use std::fs::{self, File, Permissions};
@@ -257,8 +260,8 @@ impl Runner {
         }
     }
 
-    /// Puts the shim and a file of policies where the service can read them. A file that is there
-    /// already stays, because the running service may follow it.
+    /// Puts the shim, a file of policies and one for its reports where the service can find them.
+    /// A file that is there already stays, because the running service may follow it.
     fn install(&self) -> io::Result<()> {
         let mut missing: Vec<(&str, &[u8])> = vec![];
         let current = self.open("preload.so", libc::O_RDONLY);
@@ -274,10 +277,34 @@ impl Runner {
         if !length.is_ok_and(|length| length == PORTS as u64) {
             missing.push(("policy", &[0; PORTS]));
         }
-        match missing.is_empty() {
-            true => Ok(()),
-            false => self.write(&self.directory(), &missing),
+        let reports = self.open("events", libc::O_RDONLY);
+        let length = reports.and_then(|file| file.metadata()).map(|m| m.len());
+        if !length.is_ok_and(|length| length == events::LEN as u64) {
+            missing.push(("events", &[0; events::LEN]));
         }
+        if !missing.is_empty() {
+            self.write(&self.directory(), &missing)?;
+        }
+        // Writable for the service, so that the shim in it can report, and for no one else.
+        let reports = self.open("events", libc::O_RDONLY)?;
+        std::os::unix::fs::fchown(&reports, Some(self.user()?), None)?;
+        reports.set_permissions(Permissions::from_mode(0o600))
+    }
+
+    /// A user other than root if any of the service's processes runs as one, since root can open
+    /// the file anyway, and processes that started as root keep what they opened then.
+    fn user(&self) -> io::Result<u32> {
+        let user = |pid: u32| {
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+            ids.split_whitespace().nth(1)?.parse().ok()
+        };
+        Ok(self
+            .processes()?
+            .into_iter()
+            .filter_map(user)
+            .max()
+            .unwrap_or(0))
     }
 
     /// Loads the shim when the service starts next, or no longer does.

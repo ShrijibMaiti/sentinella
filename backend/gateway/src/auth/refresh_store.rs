@@ -212,6 +212,45 @@ impl RefreshTokenStore for PgRefreshTokenStore {
 }
 
 #[cfg(test)]
+mod pg_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn rotation_catches_a_token_used_twice(pool: PgPool) {
+        let store = PgRefreshTokenStore::new(pool);
+        let unknown = store.rotate("family-a", "jti-1", "jti-2").await.unwrap();
+        assert_eq!(unknown, ReuseCheck::Unknown);
+
+        store.record("family-a", "jti-1").await.unwrap();
+        let first = store.rotate("family-a", "jti-1", "jti-2").await.unwrap();
+        let replayed = store.rotate("family-a", "jti-1", "jti-3").await.unwrap();
+        let next = store.rotate("family-a", "jti-2", "jti-3").await.unwrap();
+        assert_eq!(
+            [first, replayed, next],
+            [ReuseCheck::Valid, ReuseCheck::Reused, ReuseCheck::Valid]
+        );
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_revoked_family_stays_revoked(pool: PgPool) {
+        let store = PgRefreshTokenStore::new(pool);
+        store.record("family-a", "jti-1").await.unwrap();
+        store.record("family-b", "jti-1").await.unwrap();
+        store.revoke_family("family-a").await.unwrap();
+        // Signing out before the first refresh leaves a tombstone too.
+        store.revoke_family("family-c").await.unwrap();
+
+        assert!(store.record("family-a", "jti-2").await.is_err());
+        for family in ["family-a", "family-c"] {
+            let check = store.rotate(family, "jti-1", "jti-3").await.unwrap();
+            assert_eq!(check, ReuseCheck::Reused, "{family}");
+        }
+        let other = store.rotate("family-b", "jti-1", "jti-2").await.unwrap();
+        assert_eq!(other, ReuseCheck::Valid);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

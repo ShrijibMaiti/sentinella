@@ -82,7 +82,7 @@ export async function login(username, password) {
 
 export async function logout() {
   try {
-    await read(await send('/api/auth/logout', { method: 'POST' }))
+    await read(await send('/api/auth/logout', { method: 'POST', token: session?.token }))
   } finally {
     setSession(null)
   }

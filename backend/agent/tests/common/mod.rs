@@ -9,6 +9,7 @@ use chrono::{TimeDelta, Utc};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rcgen::{SignatureAlgorithm, PKCS_ML_DSA_65};
 use rustls::pki_types::CertificateDer;
+use sentinella_agent::remediation::proxy::Brokered;
 use sentinella_agent::remediation::Remediator;
 use sentinella_agent::server;
 use sentinella_control_plane::{agents::Agents, authorizer::Authorizer};
@@ -21,7 +22,7 @@ use sentinella_types::scope::{ScopeEntry, ScopeManifest, ScopeService, SignedSco
 use sentinella_types::service::Proto;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tonic::transport::{self, Certificate};
 use uuid::Uuid;
 
@@ -169,6 +170,11 @@ impl Agent {
             _shutdown: shutdown,
             port,
         }
+    }
+
+    /// Every handshake that it passes on from now on.
+    pub fn handshakes(&self) -> broadcast::Receiver<Brokered> {
+        self.remediator.brokered()
     }
 
     /// Waits until it reports a problem with the service on `port` that contains `expected`, or

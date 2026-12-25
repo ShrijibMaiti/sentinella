@@ -193,7 +193,12 @@ npm run dev                      # http://localhost:5173, /api forwarded to the 
 ```
 
 The console is at http://localhost:5173/app. With `SENTINELLA_DEV_LOGINS=1` set on the control plane, sign in
-as `viewer`, `operator` or `admin`, each with the password `<name>-dev-pw`.
+as `viewer`, `operator` or `admin`, each with the password `<name>-dev-pw`. Without it, add the people who
+may sign in, each a `viewer`, `operator` or `admin`:
+
+```bash
+cargo run -p sentinella-control-plane --bin sentinella-operator -- <username> operator
+```
 
 ## Tests
 
