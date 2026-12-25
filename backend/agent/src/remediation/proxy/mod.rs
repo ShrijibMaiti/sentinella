@@ -321,6 +321,7 @@ async fn broker(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         "handshake.latency_us",
         u64::try_from(brokered.latency.as_micros()).unwrap_or(u64::MAX),
     );
+    drop(handshake_span);
 
     let (mut client, mut service, sigalg) = match result {
         Ok(joined) => joined,

@@ -204,6 +204,7 @@ impl Agents {
                 } else {
                     warn!(agent, %error, "agent reported DATA_LOSS with an unrecognized message");
                 }
+                continue;
             }
 
             match warned {

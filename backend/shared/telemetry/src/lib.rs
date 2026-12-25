@@ -6,6 +6,7 @@ use opentelemetry::global;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::{Protocol, WithExportConfig};
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 static TRACER_PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
@@ -24,7 +25,9 @@ pub fn init() -> Result<(), Box<dyn Error>> {
         let telemetry_layer =
             tracing_opentelemetry::layer().with_tracer(provider.tracer("sentinella"));
 
+        // The level `fmt()` defaults to below; without it every dependency's TRACE events are kept.
         tracing_subscriber::registry()
+            .with(LevelFilter::INFO)
             .with(tracing_subscriber::fmt::layer())
             .with(telemetry_layer)
             .try_init()
