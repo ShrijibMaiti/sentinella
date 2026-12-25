@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use sentinella_types::finding::Finding;
 
+use crate::auth::token::AuthClaims;
 use crate::errors::{ApiError, ApiPath};
 use crate::store::EstateStore;
 
@@ -17,7 +18,10 @@ pub struct FindingsPage {
 
 /// `GET /api/findings` — `{items, next_cursor}`, filterable/paginated.
 /// TODO(Day 3): real cursor-based pagination over Postgres; this always returns page 1.
-pub async fn get_findings(Extension(store): Extension<Arc<dyn EstateStore>>) -> Json<FindingsPage> {
+pub async fn get_findings(
+    _claims: AuthClaims,
+    Extension(store): Extension<Arc<dyn EstateStore>>,
+) -> Json<FindingsPage> {
     Json(FindingsPage {
         items: store.findings(),
         next_cursor: None,
@@ -26,8 +30,9 @@ pub async fn get_findings(Extension(store): Extension<Arc<dyn EstateStore>>) -> 
 
 /// `GET /api/findings/:id` — the `Finding` plus a risk rationale.
 pub async fn get_finding_by_id(
-    Extension(store): Extension<Arc<dyn EstateStore>>,
     ApiPath(id): ApiPath<Uuid>,
+    _claims: AuthClaims,
+    Extension(store): Extension<Arc<dyn EstateStore>>,
 ) -> Result<Json<crate::fixtures::FindingDetail>, (StatusCode, Json<ApiError>)> {
     store
         .finding_detail(id)

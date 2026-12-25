@@ -12,7 +12,8 @@ use gateway::monitor::HandshakeMonitor;
 use gateway::store::InMemoryEstateStore;
 use gateway::AllowedOrigin;
 use sentinella_control_plane::{
-    agents::Agents, authorizer::Authorizer, config::Config, grpc, store::PgStore,
+    agents::Agents, authorizer::Authorizer, config::Config, grpc, ledger::service::LedgerService,
+    store::PgStore,
 };
 use sentinella_crypto::signing::SigningKey;
 use tokio::net::TcpListener;
@@ -64,7 +65,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let ledger_seed_path = Path::new(dir).join("ledger.seed");
     let ledger_seed = fs::read(&ledger_seed_path).map_err(|_| {
         format!(
-            "{}: ledger signing seed is required",
+            "{}: ledger signing seed is required (backend/scripts/dev-setup.sh makes one)",
             ledger_seed_path.display()
         )
     })?;
@@ -96,6 +97,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let pool = sqlx::PgPool::connect(&database_url).await?;
     sqlx::migrate!("../migrations").run(&pool).await?;
 
+    let ledger = Arc::new(
+        LedgerService::open(pool.clone(), ledger_key)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
     let store = Arc::new(PgStore::new(pool));
     store
         .seed_from_manifest(manifest)
@@ -116,7 +122,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         shutdown_rx.clone(),
     ));
 
-    // Migration events are shared with the gateway's migration SSE endpoint.
+    // Migration events go out on the console's stream.
     let (migration_events, _migration_rx) = broadcast::channel(4096);
 
     // The console accepts nobody unless development test accounts are enabled.
@@ -128,14 +134,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         _ => Arc::new(NoLogins),
     };
 
-    // Share one ledger service between the ledger endpoints and public-key endpoint.
-    let ledger_service =
-        Arc::new(sentinella_control_plane::ledger::service::LedgerService::new(ledger_key));
-
-    let ledger_public_key = Arc::new(hex::encode(ledger_service.public_key().as_bytes()));
-
-    // Sessions and the fixture estate are in memory; the ledger service is shared
-    // with the gateway's read-only ledger endpoints.
+    // shortcut: sessions live in memory, so a restart signs everyone out; and the estate is the
+    // gateway's fixtures until the inventory store implements EstateStore.
     let console = gateway::router_with_ledger(gateway::RouterConfig {
         handshakes,
         migration_events,
@@ -145,8 +145,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         allowed_origin: AllowedOrigin(origin.clone()),
         credential_store: logins,
         estate_store: Arc::new(InMemoryEstateStore::new()),
-        ledger_store: ledger_service,
-        ledger_public_key,
+        ledger_store: ledger,
         handshake_monitor: monitor,
     })
     .layer(TraceLayer::new_for_http());

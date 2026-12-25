@@ -166,8 +166,10 @@ function Ledger() {
       ) : ledger.data.items?.length ? (
         ledger.data.items.slice(0, 5).map((entry) => (
           <Well key={entry.id}>
-            <span className="text-faint">#{entry.leaf_index}</span>
-            <span className="truncate">{entry.remediation_id}</span>
+            <span className="text-faint">#{entry.index}</span>
+            <span className="truncate">
+                      {STATE_LABEL[entry.event.from]} → {STATE_LABEL[entry.event.to]}
+                    </span>
             <span className="ml-auto text-faint">{ago(entry.recorded_at)}</span>
           </Well>
         ))

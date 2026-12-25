@@ -7,7 +7,7 @@ use sentinella_types::remediation::Policy;
 use crate::auth::require_operator;
 use crate::auth::token::AuthClaims;
 use crate::errors::{ApiError, ApiJson, ApiPath};
-use crate::fixtures;
+use crate::routes::remediations::not_wired;
 
 /// Request body intentionally has no `set_by` field — it must never be settable by the
 /// caller. If a client sends one, it's silently ignored (serde just drops unknown fields
@@ -18,18 +18,14 @@ pub struct SetPolicyRequest {
     pub non_downgradable: bool,
 }
 
-/// `POST /api/policy/:service/non-downgradable` — role-gated. `set_by` comes from the
-/// verified token's `sub`, never from the request body.
+/// `POST /api/policy/{service}/non-downgradable` — role-gated. `set_by` will come from the
+/// verified token's `sub`, never from the request body. Refused until commands reach agents,
+/// because the agent is what refuses classical handshakes.
 pub async fn set_non_downgradable(
     ApiPath(service): ApiPath<Uuid>,
     claims: AuthClaims,
-    ApiJson(body): ApiJson<SetPolicyRequest>,
+    ApiJson(_body): ApiJson<SetPolicyRequest>,
 ) -> Result<Json<Policy>, (StatusCode, Json<ApiError>)> {
     require_operator(&claims)?;
-
-    Ok(Json(fixtures::policy_for(
-        service,
-        body.non_downgradable,
-        claims.sub,
-    )))
+    Err(not_wired(format!("the policy of service {service}")))
 }

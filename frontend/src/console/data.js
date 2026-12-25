@@ -16,7 +16,7 @@ export const usePlanItems = () => useQuery({ ...read('/api/plan-items'), select:
 export const useRemediations = () => useQuery({ ...read('/api/remediations'), select: (page) => page.items })
 export const useHealth = () => useQuery({ ...read('/api/health'), refetchInterval: 30_000 })
 export const useFinding = (id) => useQuery({ ...read(`/api/findings/${id}`), enabled: Boolean(id) })
-// The ledger route answers 501 until its storage lands; asking again will not change that.
+// The standalone gateway has no ledger and answers 501; asking again will not change that.
 export const useLedger = () => useQuery({ ...read('/api/ledger'), retry: false })
 
 /** Every finding, a page at a time. `all` is the pages loaded so far, flattened. */

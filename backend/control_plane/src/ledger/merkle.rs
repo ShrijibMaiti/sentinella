@@ -69,14 +69,15 @@ impl MerkleTree {
         &self.leaves
     }
 
-    /// The root hash over the first `size` leaves. `None` if `size` is 0 or exceeds the
-    /// tree's current length — RFC 6962 defines the empty tree's hash as `SHA256()` with no
-    /// input, but we treat "no entries yet" as having no meaningful root to sign instead.
+    /// The root hash over the first `size` leaves, `None` if `size` exceeds the tree's length.
+    /// The empty tree's root is `SHA256()` of no input, as RFC 6962 defines it, so an empty
+    /// ledger still has a head to sign.
     pub fn root_at(&self, size: usize) -> Option<Hash> {
-        if size == 0 || size > self.leaves.len() {
-            return None;
+        match size {
+            0 => Some(hash_bytes(&[])),
+            size if size <= self.leaves.len() => Some(subtree_hash(&self.leaves[..size])),
+            _ => None,
         }
-        Some(subtree_hash(&self.leaves[..size]))
     }
 
     /// The root hash over every leaf appended so far.
@@ -114,9 +115,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_tree_has_no_root() {
+    fn empty_tree_root_is_the_hash_of_nothing() {
         let tree = MerkleTree::new();
-        assert_eq!(tree.root(), None);
+        assert_eq!(
+            tree.root().map(hex::encode).as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
     }
 
     #[test]
@@ -168,7 +172,6 @@ mod tests {
     fn root_at_rejects_out_of_range_sizes() {
         let mut tree = MerkleTree::new();
         tree.append(b"a");
-        assert_eq!(tree.root_at(0), None);
         assert_eq!(tree.root_at(2), None);
     }
 

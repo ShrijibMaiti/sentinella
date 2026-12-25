@@ -1,5 +1,5 @@
 import { BookLock, HeartPulse } from 'lucide-react'
-import { serviceRows } from '../../lib/estate.js'
+import { STATE_LABEL, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
 import { summarize } from '../../lib/handshakes.js'
 import { useEstate, useHealth, useLedger } from '../data.js'
@@ -110,8 +110,10 @@ function LedgerTimeline() {
               {page.items.map((entry) => (
                 <li key={entry.id}>
                   <Well>
-                    <span className="text-faint tabular-nums">#{entry.leaf_index}</span>
-                    <span className="truncate">{entry.remediation_id}</span>
+                    <span className="text-faint tabular-nums">#{entry.index}</span>
+                    <span className="truncate">
+                      {STATE_LABEL[entry.event.from]} → {STATE_LABEL[entry.event.to]}
+                    </span>
                     <span className="ml-auto text-faint">{ago(entry.recorded_at)}</span>
                   </Well>
                 </li>
