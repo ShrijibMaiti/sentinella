@@ -96,14 +96,14 @@ flowchart LR
 | Control plane ↔ agent mTLS, post-quantum only | ✅ Built and tested |
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
 | Landing page | ✅ Built |
-| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read through a store interface that serves sample data until the inventory store implements it. Sign-in has test accounts only |
+| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read through a store interface that serves sample data until the inventory store implements it. Operators sign in with Argon2id passwords, and sessions survive a restart |
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
 | CBOM (CycloneDX) export, and the console reading the stored inventory | 🚧 In development |
-| Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Nothing records into it yet |
+| Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself |
 | Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 In development; `/api/health` reports liveness only |
-| Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands. Stage, promote, rollback and the non-downgradable setting answer "not implemented" until they reach agents |
+| Operator console | 🚧 Built; live handshakes, commands and the ledger are real, other views show the gateway's sample data until the inventory store lands. Commands act on remediations stored in Postgres, which nothing opens yet |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
-| Migration orchestrator (Temporal workflows that move each service through its lifecycle) | 🚧 In development; the workflow runs against a local Temporal server, but its steps don't act on agents yet |
+| Migration orchestrator (Temporal workflows that move each service through its lifecycle) | ✅ Built and tested: stage, promote, rollback and the non-downgradable setting each run as a workflow that gives the agent the command, then records its answer in Postgres, on the ledger and on the live stream. One command per remediation at a time, and one cut off by a restart is finished by the next control plane |
 
 ## Repository
 
@@ -128,6 +128,7 @@ frontend/                landing page and operator console (Vite, React 19, Tail
 - Rust 1.100.1 (the version CI pins), clang, `libbpf-dev`, `protobuf-compiler`, `nftables`, `iproute2`.
 - **OpenSSL 3.5 or newer**, for ML-DSA and `X25519MLKEM768`.
 - PostgreSQL 15 or newer, for the control plane's store. The Docker command below works.
+- The [Temporal CLI](https://docs.temporal.io/cli), whose dev server carries out commands to agents.
 - Docker with Compose, for the testbed.
 - Node 26, for the frontend.
 - Root, for eBPF and the proxy. Without root the agent warns and uses the other discovery methods.
@@ -165,12 +166,15 @@ cd backend
 docker run -d --name sentinella-db -e POSTGRES_PASSWORD=sentinella -e POSTGRES_DB=sentinella \
   -p 127.0.0.1:5432:5432 postgres:17
 
-# terminal 1: agents connect on :7443, the console API listens on :3000
+# terminal 1: Temporal, which the control plane gives commands to agents through
+temporal server start-dev
+
+# terminal 2: agents connect on :7443, the console API listens on :3000
 export DATABASE_URL=postgres://postgres:sentinella@127.0.0.1:5432/sentinella
 SENTINELLA_DEV_LOGINS=1 cargo run -p sentinella-control-plane --bin sentinella-control-plane -- \
   .dev/control-plane 127.0.0.1:7443 127.0.0.1:3000 http://localhost:5173
 
-# terminal 2: as root, so the agent sees live traffic and can run proxies
+# terminal 3: as root, so the agent sees live traffic and can run proxies
 cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7443
 ```
 

@@ -470,11 +470,17 @@ async fn in_a_namespace() {
     let result = o.order(&agent, Staged, Hybrid, true).await;
     assert!(result.success, "{result:?}");
     assert_eq!(clients.see(classical()).await, None);
-    // Nor does it get lost on the way forward.
-    for to in [Hybrid, PqcPreferred] {
+    // Nor does it get lost on the way forward, nor go back before classical is allowed again.
+    for to in [PqcPreferred, Staged, Discovered] {
         o.fail(&agent, Hybrid, to, Hybrid, "non-downgradable").await;
         assert_eq!(clients.see(classical()).await, None);
     }
+    let result = o.order(&agent, Hybrid, Hybrid, false).await;
+    assert!(result.success, "{result:?}");
+    assert_eq!(clients.see(classical()).await, seen(X25519, "modern"));
+    let result = o.order(&agent, Hybrid, Hybrid, true).await;
+    assert!(result.success, "{result:?}");
+    assert_eq!(clients.see(classical()).await, None);
     let result = o.order(&agent, Hybrid, PqcPreferred, true).await;
     assert!(result.success, "{result:?}");
     assert_eq!(clients.see(classical()).await, None);
