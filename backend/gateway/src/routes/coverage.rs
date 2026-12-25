@@ -4,6 +4,8 @@ use serde::Serialize;
 
 use sentinella_types::finding::HowFound;
 
+use crate::auth::token::AuthClaims;
+
 // Gateway-local; no shared type (sent to Shrijib for sign-off before finalizing).
 // NOT in Shrijib's route list from his latest message — worth confirming this route is
 // still in scope for this PR before investing further here.
@@ -30,7 +32,7 @@ pub struct CoverageResponse {
     pub generated_at: DateTime<Utc>,
 }
 
-pub async fn get_coverage() -> Json<CoverageResponse> {
+pub async fn get_coverage(_claims: AuthClaims) -> Json<CoverageResponse> {
     Json(CoverageResponse {
         total_assets: 2,
         covered_assets: 2,

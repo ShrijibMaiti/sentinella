@@ -99,9 +99,9 @@ flowchart LR
 | Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read through a store interface that serves sample data until the inventory store implements it. Sign-in has test accounts only |
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
 | CBOM (CycloneDX) export, and the console reading the stored inventory | 🚧 In development |
-| Signed, append-only ledger with inclusion proofs | 🚧 In development |
+| Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Nothing records into it yet |
 | Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 In development; `/api/health` reports liveness only |
-| Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands, and the ledger view waits on ledger storage |
+| Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands. Stage, promote, rollback and the non-downgradable setting answer "not implemented" until they reach agents |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
 | Migration orchestrator (Temporal workflows that move each service through its lifecycle) | 🚧 In development; the workflow runs against a local Temporal server, but its steps don't act on agents yet |
 

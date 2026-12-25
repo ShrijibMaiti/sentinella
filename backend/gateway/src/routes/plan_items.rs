@@ -4,6 +4,7 @@ use axum::{Extension, Json};
 
 use sentinella_types::remediation::PlanItem;
 
+use crate::auth::token::AuthClaims;
 use crate::store::EstateStore;
 
 #[derive(Debug, serde::Serialize)]
@@ -14,6 +15,7 @@ pub struct PlanItemsResponse {
 
 /// `GET /api/plan-items` — returns a paginated response.
 pub async fn get_plan_items(
+    _claims: AuthClaims,
     Extension(store): Extension<Arc<dyn EstateStore>>,
 ) -> Json<PlanItemsResponse> {
     Json(PlanItemsResponse {

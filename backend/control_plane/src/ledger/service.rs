@@ -1,267 +1,359 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
+//! The transparency ledger: an append-only Merkle tree whose leaves live in Postgres
+//! (`ledger_entries`), with a tree head signed by both Ed25519 and ML-DSA-65 after every append.
+//! Each leaf is the exact JSON bytes of one `MigrationEvent`.
 
-use chrono::{DateTime, Utc};
-use gateway::ledger_store::{LedgerPageData, LedgerStore};
-use gateway::routes::ledger::{
-    InclusionProof as ApiInclusionProof, LedgerEntry, TreeHead, WireDualSignature,
-};
-use sentinella_crypto::signing::{PublicKey, SigningKey};
+use std::collections::HashMap;
+use std::error::Error;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use chrono::{DateTime, SubsecRound, Utc};
+use gateway::ledger_store::{LedgerError, LedgerStore};
+use gateway::routes::ledger::{InclusionProof, LedgerEntry, LedgerPage, LedgerPublicKey, TreeHead};
+use sentinella_crypto::signing::{SigningKey, ED25519_LEN};
+use sentinella_types::event::MigrationEvent;
+use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::ledger::{merkle::MerkleTree, proof::InclusionProof, signed_head::SignedTreeHead};
+use super::{merkle::MerkleTree, signed_head::SignedTreeHead};
+
+type BoxError = Box<dyn Error + Send + Sync>;
 
 const PAGE_SIZE: usize = 50;
 
-struct StoredEntry {
-    id: Uuid,
-    remediation_id: Uuid,
-    recorded_at: DateTime<Utc>,
-}
-
-struct LedgerState {
+struct Ledger {
     tree: MerkleTree,
-    entries: Vec<StoredEntry>,
-    indices: HashMap<Uuid, usize>,
+    entries: Vec<LedgerEntry>,
+    by_id: HashMap<Uuid, usize>,
+    /// Always signed over `tree` as it is now.
+    head: TreeHead,
 }
 
-/// In-memory transparency ledger.
-///
-/// Callers supply canonical leaf bytes. The service does not define
-/// remediation-event serialization or alter the shared cryptographic format.
 pub struct LedgerService {
     key: SigningKey,
-    public_key: PublicKey,
-    state: Mutex<LedgerState>,
+    pool: PgPool,
+    /// Held across a whole append, so indices are dense and in order.
+    appending: tokio::sync::Mutex<()>,
+    ledger: Mutex<Ledger>,
+}
+
+fn sign(tree: &MerkleTree, key: &SigningKey) -> Result<TreeHead, BoxError> {
+    let head = SignedTreeHead::sign(tree, Utc::now(), key).map_err(|error| error.to_string())?;
+    Ok(TreeHead {
+        tree_size: head.tree_size,
+        root_hash: hex::encode(head.root_hash),
+        timestamp_unix: head.timestamp.timestamp(),
+        timestamp_nanos: head.timestamp.timestamp_subsec_nanos(),
+        signature: (&head.signature).into(),
+    })
 }
 
 impl LedgerService {
-    pub fn new(key: SigningKey) -> Self {
-        let public_key = key.public_key();
+    /// Rebuilds the tree from every stored entry and signs a head over it.
+    pub async fn open(pool: PgPool, key: SigningKey) -> Result<Self, BoxError> {
+        let rows: Vec<(i64, Uuid, Vec<u8>, DateTime<Utc>)> =
+            sqlx::query_as("SELECT idx, id, leaf, recorded_at FROM ledger_entries ORDER BY idx")
+                .fetch_all(&pool)
+                .await?;
 
-        Self {
+        let mut tree = MerkleTree::new();
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut by_id = HashMap::with_capacity(rows.len());
+        for (idx, id, leaf, recorded_at) in rows {
+            // A gap means rows went missing behind the ledger's back: refuse to serve a tree
+            // that hides it.
+            if usize::try_from(idx).ok() != Some(entries.len()) {
+                return Err(format!("ledger_entries: entry {} is missing", entries.len()).into());
+            }
+            let event = serde_json::from_slice(&leaf)
+                .map_err(|error| format!("ledger_entries: entry {idx} is not an event: {error}"))?;
+            tree.append(&leaf);
+            by_id.insert(id, entries.len());
+            entries.push(LedgerEntry {
+                id,
+                index: entries.len() as u64,
+                leaf: hex::encode(&leaf),
+                event,
+                recorded_at,
+            });
+        }
+
+        let head = sign(&tree, &key)?;
+        Ok(Self {
             key,
-            public_key,
-            state: Mutex::new(LedgerState {
-                tree: MerkleTree::new(),
-                entries: Vec::new(),
-                indices: HashMap::new(),
+            pool,
+            appending: tokio::sync::Mutex::new(()),
+            ledger: Mutex::new(Ledger {
+                tree,
+                entries,
+                by_id,
+                head,
             }),
-        }
+        })
     }
 
-    pub fn public_key(&self) -> PublicKey {
-        self.public_key.clone()
+    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        // Every change under this lock is a few assignments that cannot panic halfway.
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Appends an already-canonicalized leaf.
-    /// Duplicate entry IDs are rejected.
-    pub fn append(
-        &self,
-        id: Uuid,
-        remediation_id: Uuid,
-        recorded_at: DateTime<Utc>,
-        leaf_data: &[u8],
-    ) -> Result<u64, &'static str> {
-        let mut state = self.state.lock().map_err(|_| "ledger lock poisoned")?;
+    /// Records one event and returns its index, once it is stored and covered by a new signed
+    /// tree head. If storing fails, nothing changes.
+    pub async fn append(&self, event: &MigrationEvent) -> Result<u64, BoxError> {
+        let _appending = self.appending.lock().await;
+        let leaf = serde_json::to_vec(event)?;
 
-        if state.indices.contains_key(&id) {
-            return Err("duplicate ledger entry ID");
-        }
+        // shortcut: copies every leaf hash per append, which is nothing at this scale; sign
+        // without the copy if the ledger reaches millions of entries.
+        let (index, mut tree) = {
+            let ledger = self.ledger();
+            (ledger.entries.len(), ledger.tree.clone())
+        };
+        tree.append(&leaf);
+        let head = sign(&tree, &self.key)?;
 
-        let index = state.tree.append(leaf_data);
-        let index_u64 = u64::try_from(index).map_err(|_| "ledger index overflow")?;
+        let id = Uuid::new_v4();
+        // Postgres keeps microseconds; trim now so the time served matches the time stored.
+        let recorded_at = Utc::now().trunc_subsecs(6);
+        sqlx::query(
+            "INSERT INTO ledger_entries (idx, id, leaf, recorded_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(i64::try_from(index)?)
+        .bind(id)
+        .bind(&leaf)
+        .bind(recorded_at)
+        .execute(&self.pool)
+        .await?;
 
-        state.entries.push(StoredEntry {
+        let mut ledger = self.ledger();
+        ledger.tree = tree;
+        ledger.by_id.insert(id, index);
+        ledger.entries.push(LedgerEntry {
             id,
-            remediation_id,
+            index: index as u64,
+            leaf: hex::encode(&leaf),
+            event: event.clone(),
             recorded_at,
         });
-        state.indices.insert(id, index);
-
-        Ok(index_u64)
-    }
-
-    fn api_proof(proof: InclusionProof) -> Option<ApiInclusionProof> {
-        Some(ApiInclusionProof {
-            leaf_index: u64::try_from(proof.leaf_index).ok()?,
-            tree_size: u64::try_from(proof.tree_size).ok()?,
-            audit_path: proof.audit_path.iter().map(hex::encode).collect(),
-        })
+        ledger.head = head;
+        Ok(index as u64)
     }
 }
 
 impl LedgerStore for LedgerService {
-    fn page(&self, cursor: Option<&str>) -> Option<LedgerPageData> {
-        let state = self.state.lock().ok()?;
-        let total = state.entries.len();
-
-        if total == 0 {
-            return None;
-        }
-
-        // The cursor is an opaque decimal offset. Invalid cursors are rejected.
+    fn page(&self, cursor: Option<u64>) -> Result<LedgerPage, LedgerError> {
+        let ledger = self.ledger();
+        let total = ledger.entries.len();
         let start = match cursor {
-            Some(value) => value.parse::<usize>().ok()?,
             None => 0,
+            Some(cursor) => usize::try_from(cursor)
+                .ok()
+                .filter(|&cursor| cursor < total)
+                .ok_or(LedgerError::BadCursor)?,
         };
-
-        if start >= total {
-            return None;
-        }
-
-        let end = start.saturating_add(PAGE_SIZE).min(total);
-
-        let timestamp = Utc::now();
-        let signed_head = SignedTreeHead::sign(&state.tree, timestamp, &self.key).ok()?;
-
-        let tree_head = TreeHead {
-            tree_size: signed_head.tree_size,
-            root_hash: hex::encode(signed_head.root_hash),
-            timestamp: signed_head.timestamp,
-            signature: WireDualSignature::from(&signed_head.signature),
-        };
-
-        let items = state.entries[start..end]
-            .iter()
-            .enumerate()
-            .map(|(offset, entry)| {
-                let index = start + offset;
-                LedgerEntry {
-                    id: entry.id,
-                    leaf_index: index as u64,
-                    remediation_id: entry.remediation_id,
-                    recorded_at: entry.recorded_at,
-                    leaf_hash: hex::encode(state.tree.leaves()[index]),
-                }
-            })
-            .collect();
-
-        Some(LedgerPageData {
-            items,
-            tree_head,
+        let end = (start + PAGE_SIZE).min(total);
+        Ok(LedgerPage {
+            items: ledger.entries[start..end].to_vec(),
+            tree_head: ledger.head.clone(),
             next_cursor: (end < total).then(|| end.to_string()),
         })
     }
 
-    fn proof(&self, id: Uuid) -> Option<ApiInclusionProof> {
-        let state = self.state.lock().ok()?;
-        let index = *state.indices.get(&id)?;
-        let proof = state.tree.prove(index, state.tree.len())?;
+    fn proof(&self, id: Uuid) -> Result<InclusionProof, LedgerError> {
+        let ledger = self.ledger();
+        let &index = ledger.by_id.get(&id).ok_or(LedgerError::NotFound)?;
+        let proof = ledger
+            .tree
+            .prove(index, ledger.tree.len())
+            .ok_or(LedgerError::NotFound)?;
+        Ok(InclusionProof {
+            leaf_index: index as u64,
+            tree_size: proof.tree_size as u64,
+            leaf: ledger.entries[index].leaf.clone(),
+            audit_path: proof.audit_path.iter().map(hex::encode).collect(),
+            tree_head: ledger.head.clone(),
+        })
+    }
 
-        Self::api_proof(proof)
+    fn public_key(&self) -> Result<LedgerPublicKey, LedgerError> {
+        let key = self.key.public_key();
+        let (ed25519, ml_dsa_65) = key.as_bytes().split_at(ED25519_LEN);
+        Ok(LedgerPublicKey {
+            ed25519: hex::encode(ed25519),
+            ml_dsa_65: hex::encode(ml_dsa_65),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::merkle::Hash;
+    use crate::ledger::proof::{self, verify_inclusion};
+    use chrono::TimeZone;
+    use sentinella_crypto::signing::PublicKey;
+    use sentinella_types::remediation::State;
+    use sentinella_types::scope::DualSignature;
 
-    fn service() -> LedgerService {
-        let key = SigningKey::from_seed(&[7; SigningKey::SEED_LEN])
-            .expect("test signing seed should be valid");
-        LedgerService::new(key)
+    fn key() -> SigningKey {
+        SigningKey::from_seed(&[7; SigningKey::SEED_LEN]).unwrap()
     }
 
-    #[test]
-    fn append_assigns_sequential_indices() {
-        let ledger = service();
+    fn event(to: State) -> MigrationEvent {
+        MigrationEvent {
+            remediation_id: Uuid::new_v4(),
+            service_id: Uuid::new_v4(),
+            from: State::Discovered,
+            to,
+            at: Utc::now(),
+        }
+    }
 
-        let first = ledger
-            .append(Uuid::new_v4(), Uuid::new_v4(), Utc::now(), b"leaf-1")
-            .unwrap();
-        let second = ledger
-            .append(Uuid::new_v4(), Uuid::new_v4(), Utc::now(), b"leaf-2")
-            .unwrap();
+    fn hash(hex_text: &str) -> Hash {
+        hex::decode(hex_text).unwrap().try_into().unwrap()
+    }
 
-        assert_eq!(first, 0);
-        assert_eq!(second, 1);
+    /// Checks a served tree head exactly as a client would: from its JSON fields and the served
+    /// public key alone.
+    fn assert_head_verifies(head: &TreeHead, key: &LedgerPublicKey) {
+        let mut public = hex::decode(&key.ed25519).unwrap();
+        public.extend(hex::decode(&key.ml_dsa_65).unwrap());
+        let signed = SignedTreeHead {
+            tree_size: head.tree_size,
+            root_hash: hash(&head.root_hash),
+            timestamp: Utc
+                .timestamp_opt(head.timestamp_unix, head.timestamp_nanos)
+                .unwrap(),
+            signature: DualSignature {
+                ed25519: hex::decode(&head.signature.ed25519).unwrap(),
+                ml_dsa_65: hex::decode(&head.signature.ml_dsa_65).unwrap(),
+            },
+        };
+        signed
+            .verify(&PublicKey::from_bytes(public).unwrap())
+            .expect("the served tree head must verify");
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn an_empty_ledger_has_a_signed_head_of_size_zero(pool: PgPool) {
+        let ledger = LedgerService::open(pool, key()).await.unwrap();
 
         let page = ledger.page(None).unwrap();
-        assert_eq!(page.items.len(), 2);
-        assert_eq!(page.tree_head.tree_size, 2);
-        assert_eq!(page.items[0].leaf_index, 0);
-        assert_eq!(page.items[1].leaf_index, 1);
+        assert!(page.items.is_empty());
+        assert_eq!(page.tree_head.tree_size, 0);
+        assert_head_verifies(&page.tree_head, &ledger.public_key().unwrap());
+
+        assert_eq!(ledger.page(Some(0)).unwrap_err(), LedgerError::BadCursor);
+        assert_eq!(
+            ledger.proof(Uuid::new_v4()).unwrap_err(),
+            LedgerError::NotFound
+        );
     }
 
-    #[test]
-    fn duplicate_entry_id_is_rejected_without_mutating_ledger() {
-        let ledger = service();
-        let id = Uuid::new_v4();
-
-        ledger
-            .append(id, Uuid::new_v4(), Utc::now(), b"original")
-            .unwrap();
-
-        let result = ledger.append(id, Uuid::new_v4(), Utc::now(), b"duplicate");
-
-        assert_eq!(result, Err("duplicate ledger entry ID"));
+    #[sqlx::test(migrations = "../migrations")]
+    async fn every_entry_has_a_proof_a_client_can_check(pool: PgPool) {
+        let ledger = LedgerService::open(pool, key()).await.unwrap();
+        let events = [
+            event(State::Staged),
+            event(State::Hybrid),
+            event(State::PqcPreferred),
+        ];
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(ledger.append(event).await.unwrap(), i as u64);
+        }
 
         let page = ledger.page(None).unwrap();
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.tree_head.tree_size, 1);
+        assert_eq!(page.tree_head.tree_size, 3);
+        assert_head_verifies(&page.tree_head, &ledger.public_key().unwrap());
+
+        for (entry, event) in page.items.iter().zip(&events) {
+            assert_eq!(&entry.event, event);
+            let leaf = hex::decode(&entry.leaf).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<MigrationEvent>(&leaf).unwrap(),
+                *event
+            );
+
+            let served = ledger.proof(entry.id).unwrap();
+            assert_eq!(served.leaf, entry.leaf);
+            assert_eq!(served.tree_head, page.tree_head);
+            let path = proof::InclusionProof {
+                leaf_index: served.leaf_index as usize,
+                tree_size: served.tree_size as usize,
+                audit_path: served.audit_path.iter().map(|h| hash(h)).collect(),
+            };
+            assert!(verify_inclusion(
+                &leaf,
+                &path,
+                &hash(&served.tree_head.root_hash)
+            ));
+        }
     }
 
-    #[test]
-    fn pagination_returns_next_cursor_and_remaining_entries() {
-        let ledger = service();
+    #[sqlx::test(migrations = "../migrations")]
+    async fn the_ledger_survives_a_restart(pool: PgPool) {
+        let before = LedgerService::open(pool.clone(), key()).await.unwrap();
+        before.append(&event(State::Staged)).await.unwrap();
+        before.append(&event(State::Hybrid)).await.unwrap();
+        let page_before = before.page(None).unwrap();
 
+        let after = LedgerService::open(pool, key()).await.unwrap();
+        let page_after = after.page(None).unwrap();
+
+        assert_eq!(page_after.items, page_before.items);
+        assert_eq!(page_after.tree_head.tree_size, 2);
+        assert_eq!(
+            page_after.tree_head.root_hash,
+            page_before.tree_head.root_hash
+        );
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn pages_hold_fifty_entries_and_point_at_the_next(pool: PgPool) {
+        let ledger = LedgerService::open(pool, key()).await.unwrap();
         for _ in 0..51 {
-            ledger
-                .append(Uuid::new_v4(), Uuid::new_v4(), Utc::now(), b"leaf")
-                .unwrap();
+            ledger.append(&event(State::Staged)).await.unwrap();
         }
 
-        let first_page = ledger.page(None).unwrap();
-        assert_eq!(first_page.items.len(), PAGE_SIZE);
-        assert_eq!(first_page.next_cursor.as_deref(), Some("50"));
-        assert_eq!(first_page.tree_head.tree_size, 51);
+        let first = ledger.page(None).unwrap();
+        assert_eq!(first.items.len(), 50);
+        assert_eq!(first.next_cursor.as_deref(), Some("50"));
 
-        let second_page = ledger.page(Some("50")).unwrap();
-        assert_eq!(second_page.items.len(), 1);
-        assert!(second_page.next_cursor.is_none());
-        assert_eq!(second_page.items[0].leaf_index, 50);
+        let second = ledger.page(Some(50)).unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].index, 50);
+        assert!(second.next_cursor.is_none());
+        assert_eq!(ledger.page(Some(51)).unwrap_err(), LedgerError::BadCursor);
     }
 
-    #[test]
-    fn invalid_and_out_of_range_cursors_are_rejected() {
-        let ledger = service();
-        ledger
-            .append(Uuid::new_v4(), Uuid::new_v4(), Utc::now(), b"leaf")
-            .unwrap();
+    #[sqlx::test(migrations = "../migrations")]
+    async fn stored_entries_cannot_be_changed_or_removed(pool: PgPool) {
+        let ledger = LedgerService::open(pool.clone(), key()).await.unwrap();
+        ledger.append(&event(State::Staged)).await.unwrap();
 
-        assert!(ledger.page(Some("invalid")).is_none());
-        assert!(ledger.page(Some("1")).is_none());
-    }
-
-    #[test]
-    fn empty_ledger_and_missing_proof_return_none() {
-        let ledger = service();
-
-        assert!(ledger.page(None).is_none());
-        assert!(ledger.proof(Uuid::new_v4()).is_none());
-    }
-
-    #[test]
-    fn inclusion_proof_contains_expected_index_and_tree_size() {
-        let ledger = service();
-        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-
-        for (index, id) in ids.iter().enumerate() {
-            ledger
-                .append(
-                    *id,
-                    Uuid::new_v4(),
-                    Utc::now(),
-                    format!("leaf-{index}").as_bytes(),
-                )
-                .unwrap();
+        for statement in [
+            "UPDATE ledger_entries SET leaf = '\\x00'",
+            "DELETE FROM ledger_entries",
+            "TRUNCATE ledger_entries",
+        ] {
+            assert!(
+                sqlx::query(statement).execute(&pool).await.is_err(),
+                "{statement} was allowed"
+            );
         }
+    }
 
-        let proof = ledger.proof(ids[1]).unwrap();
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_missing_entry_stops_the_ledger_from_opening(pool: PgPool) {
+        // Written straight to the table, as if entry 0 had been removed.
+        sqlx::query(
+            "INSERT INTO ledger_entries (idx, id, leaf, recorded_at) VALUES (1, $1, $2, now())",
+        )
+        .bind(Uuid::new_v4())
+        .bind(serde_json::to_vec(&event(State::Staged)).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
 
-        assert_eq!(proof.leaf_index, 1);
-        assert_eq!(proof.tree_size, 3);
-        assert!(!proof.audit_path.is_empty());
+        assert!(LedgerService::open(pool, key()).await.is_err());
     }
 }
