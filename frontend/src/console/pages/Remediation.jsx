@@ -62,6 +62,8 @@ function MigrationCard({ remediation, name, mayAct }) {
   const pending = action === 'stage' ? 1 : action === 'promote' ? current + 1 : action === 'rollback' ? current - 1 : null
   const next = LIFECYCLE[current + 1]
   const previous = LIFECYCLE[current - 1]
+  // The gateway refuses to roll back a service that refuses classical clients.
+  const strict = usePolicy(remediation.service_id).data?.non_downgradable
   const Icon = CLASSES.find(([c]) => c === remediation.class)[1]
 
   return (
@@ -85,12 +87,15 @@ function MigrationCard({ remediation, name, mayAct }) {
               </button>
             )
           )}
-          {previous && (
-            <button type="button" disabled={step.isPending} onClick={() => step.mutate('rollback')} className={secondaryButton}>
-              <Undo2 aria-hidden="true" className="size-3.5" />
-              Roll back to {STATE_LABEL[previous]}
-            </button>
-          )}
+          {previous &&
+            (strict ? (
+              <p className="self-center font-mono text-[11px] text-muted">Refuses classical clients: allow them below to roll back</p>
+            ) : (
+              <button type="button" disabled={step.isPending} onClick={() => step.mutate('rollback')} className={secondaryButton}>
+                <Undo2 aria-hidden="true" className="size-3.5" />
+                Roll back to {STATE_LABEL[previous]}
+              </button>
+            ))}
         </div>
       )}
       <div aria-live="polite" className="empty:hidden">
@@ -234,7 +239,7 @@ export default function Remediation() {
   const busiest = CLASSES.find(([c]) => (remediations.data ?? []).some((r) => r.class === c && !r.closed_at))?.[0] ?? 'interposer'
   const tab = CLASSES.some(([c]) => c === params.get('class')) ? params.get('class') : busiest
   const estate = useEstate()
-  const findings = useFindings()
+  const findings = useFindings({ complete: true })
   const rows = serviceRows(estate.data, findings.all, undefined, remediations.data)
   const name = (id) => rows.find((r) => r.id === id)?.name ?? id
   const items = (remediations.data ?? []).filter((r) => r.class === tab)
