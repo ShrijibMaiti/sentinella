@@ -21,6 +21,7 @@ pub mod errors;
 pub mod fixtures;
 pub mod ledger_store;
 pub mod monitor;
+pub mod remediator;
 pub mod sse;
 pub mod store;
 
@@ -39,6 +40,7 @@ use crate::auth::refresh_store::RefreshTokenStore;
 use crate::auth::revocation::RevocationStore;
 use crate::auth::service::TokenService;
 use crate::ledger_store::LedgerStore;
+use crate::remediator::{NoRemediator, Remediator};
 use crate::store::EstateStore;
 
 /// Wraps the configured Origin accepted on cookie-mutating auth routes.
@@ -57,6 +59,7 @@ pub struct RouterConfig {
     pub estate_store: Arc<dyn EstateStore>,
     pub ledger_store: Arc<dyn LedgerStore>,
     pub handshake_monitor: Arc<monitor::HandshakeMonitor>,
+    pub remediator: Arc<dyn Remediator>,
 }
 
 /// Builds the gateway router with no ledger and no migration events, as the standalone gateway
@@ -83,6 +86,7 @@ pub fn router(
         estate_store,
         ledger_store: Arc::new(crate::ledger_store::NoLedger),
         handshake_monitor: Arc::new(monitor::HandshakeMonitor::new()),
+        remediator: Arc::new(NoRemediator),
     })
 }
 
@@ -99,6 +103,7 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         estate_store,
         ledger_store,
         handshake_monitor,
+        remediator,
     } = config;
 
     handshake_monitor.start(handshakes.subscribe());
@@ -170,6 +175,7 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         .layer(Extension(estate_store))
         .layer(Extension(ledger_store))
         .layer(Extension(handshake_monitor))
+        .layer(Extension(remediator))
 }
 
 /// Compatibility wrapper for callers using the monitor-oriented builder name.
@@ -196,6 +202,7 @@ mod tests {
     use crate::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
     use crate::auth::revocation::{InMemoryRevocationStore, RevocationStore};
     use crate::auth::service::TokenService;
+    use crate::remediator::RemediatorError;
     use crate::sse;
     use crate::store::{EstateStore, InMemoryEstateStore};
     use crate::AllowedOrigin;
@@ -205,8 +212,10 @@ mod tests {
         response::IntoResponse,
     };
     use http_body_util::BodyExt;
+    use sentinella_types::remediation::{Policy, Remediation, State};
     use std::sync::Arc;
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     fn test_token_service() -> Arc<TokenService> {
         Arc::new(TokenService::from_bytes(&[0x42; 32]).unwrap())
@@ -914,31 +923,43 @@ mod tests {
         }
     }
 
+    const COMMANDS: [(&str, &str); 4] = [
+        (
+            "/api/remediations/77777777-7777-7777-7777-777777777777/stage",
+            "",
+        ),
+        (
+            "/api/remediations/77777777-7777-7777-7777-777777777777/promote",
+            "",
+        ),
+        (
+            "/api/remediations/77777777-7777-7777-7777-777777777777/rollback",
+            r#"{"to":"staged"}"#,
+        ),
+        (
+            "/api/policy/33333333-3333-3333-3333-333333333333/non-downgradable",
+            r#"{"non_downgradable":true}"#,
+        ),
+    ];
+
+    fn command(uri: &str, body: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn commands_are_refused_until_they_reach_agents() {
+    async fn a_gateway_without_a_control_plane_refuses_commands() {
         use crate::auth::roles::Role;
 
         let (operator, _) = test_token_service()
             .issue("test-operator", &Role::Operator)
             .unwrap();
-        for (uri, body) in [
-            (
-                "/api/remediations/77777777-7777-7777-7777-777777777777/stage",
-                "",
-            ),
-            (
-                "/api/remediations/77777777-7777-7777-7777-777777777777/promote",
-                "",
-            ),
-            (
-                "/api/remediations/77777777-7777-7777-7777-777777777777/rollback",
-                "",
-            ),
-            (
-                "/api/policy/33333333-3333-3333-3333-333333333333/non-downgradable",
-                r#"{"non_downgradable":true}"#,
-            ),
-        ] {
+        for (uri, body) in COMMANDS {
             let (tx, _rx) = tokio::sync::broadcast::channel(1);
             let response = router(
                 tx,
@@ -949,19 +970,129 @@ mod tests {
                 test_credential_store(),
                 test_estate_store(),
             )
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {operator}"))
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
+            .oneshot(command(uri, body, &operator))
             .await
             .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{uri}");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
         }
+    }
+
+    /// Remembers what it was asked, and refuses everything as busy.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::remediator::Remediator for Recording {
+        async fn stage(&self, id: Uuid, actor: &str) -> Result<Remediation, RemediatorError> {
+            self.0.lock().unwrap().push(format!("{actor} stage {id}"));
+            Err(RemediatorError::Busy)
+        }
+        async fn promote(&self, id: Uuid, actor: &str) -> Result<Remediation, RemediatorError> {
+            self.0.lock().unwrap().push(format!("{actor} promote {id}"));
+            Err(RemediatorError::Busy)
+        }
+        async fn rollback(
+            &self,
+            id: Uuid,
+            to: State,
+            actor: &str,
+        ) -> Result<Remediation, RemediatorError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{actor} rollback {id} to {to}"));
+            Err(RemediatorError::Busy)
+        }
+        async fn set_non_downgradable(
+            &self,
+            service: Uuid,
+            on: bool,
+            actor: &str,
+        ) -> Result<Policy, RemediatorError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{actor} policy {service} {on}"));
+            Err(RemediatorError::Busy)
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_go_to_the_remediator_as_the_signed_in_operator() {
+        use crate::auth::roles::Role;
+
+        let recording = Arc::new(Recording::default());
+        let app = |remediator: Arc<Recording>| {
+            let (handshakes, _) = tokio::sync::broadcast::channel(1);
+            let (migration_events, _) = tokio::sync::broadcast::channel(1);
+            super::router_with_ledger(super::RouterConfig {
+                handshakes,
+                migration_events,
+                token_service: test_token_service(),
+                revocation_store: test_revocation_store(),
+                refresh_token_store: test_refresh_token_store(),
+                allowed_origin: test_allowed_origin(),
+                credential_store: test_credential_store(),
+                estate_store: test_estate_store(),
+                ledger_store: Arc::new(crate::ledger_store::NoLedger),
+                handshake_monitor: Arc::new(crate::monitor::HandshakeMonitor::new()),
+                remediator,
+            })
+        };
+        let (sneha, _) = test_token_service()
+            .issue("sneha", &Role::Operator)
+            .unwrap();
+        for (uri, body) in COMMANDS {
+            let response = app(recording.clone())
+                .oneshot(command(uri, body, &sneha))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{uri}");
+        }
+        assert_eq!(
+            *recording.0.lock().unwrap(),
+            [
+                "sneha stage 77777777-7777-7777-7777-777777777777",
+                "sneha promote 77777777-7777-7777-7777-777777777777",
+                "sneha rollback 77777777-7777-7777-7777-777777777777 to staged",
+                "sneha policy 33333333-3333-3333-3333-333333333333 true",
+            ]
+        );
+
+        // Who did it comes from the token alone, and a viewer gets nowhere.
+        let refused = [
+            (
+                "/api/policy/33333333-3333-3333-3333-333333333333/non-downgradable",
+                r#"{"non_downgradable":true,"set_by":"someone-else"}"#,
+            ),
+            (
+                "/api/remediations/77777777-7777-7777-7777-777777777777/rollback",
+                "",
+            ),
+        ];
+        for (uri, body) in refused {
+            let response = app(recording.clone())
+                .oneshot(command(uri, body, &sneha))
+                .await
+                .unwrap();
+            assert!(
+                response.status().is_client_error(),
+                "{uri}: {}",
+                response.status()
+            );
+        }
+        let (viewer, _) = test_token_service().issue("v", &Role::Viewer).unwrap();
+        let (uri, body) = COMMANDS[0];
+        let response = app(recording.clone())
+            .oneshot(command(uri, body, &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            recording.0.lock().unwrap().len(),
+            4,
+            "nothing more reached it"
+        );
     }
 
     #[tokio::test]

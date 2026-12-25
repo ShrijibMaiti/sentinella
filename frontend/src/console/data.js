@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { useSyncExternalStore } from 'react'
 import { api, getSession, onSessionChange } from '../api/client.js'
+import { verifyEntry } from '../lib/verifyInclusion.js'
 
 export const useSession = () => useSyncExternalStore(onSessionChange, getSession)
 
@@ -19,6 +20,18 @@ export const usePolicy = (serviceId) => useQuery(read(`/api/policy/${serviceId}`
 export const useFinding = (id) => useQuery({ ...read(`/api/findings/${id}`), enabled: Boolean(id) })
 // The standalone gateway has no ledger and answers 501; asking again will not change that.
 export const useLedger = () => useQuery({ ...read('/api/ledger'), retry: false })
+// shortcut: the key comes from the gateway it vouches for, so this shows the ledger is consistent, not
+// who signed it; build the key into the console, or show its fingerprint to compare, before relying on it.
+export const useLedgerKey = () => useQuery({ ...read('/api/ledger/public-key'), staleTime: Infinity })
+
+/** Checks one entry in the browser: its proof, against a tree head both signatures hold for. */
+export const useVerifiedEntry = (entry, key) =>
+  useQuery({
+    queryKey: ['verified', entry.id, entry.leaf],
+    queryFn: async ({ signal }) => verifyEntry(entry, await api(`/api/ledger/${entry.id}/proof`, { signal }), key),
+    enabled: Boolean(key),
+    staleTime: Infinity,
+  })
 
 /** Every finding, a page at a time. `all` is the pages loaded so far, flattened. */
 export function useFindings() {

@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use axum::{http::StatusCode, Extension, Json};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use sentinella_types::remediation::Remediation;
+use sentinella_types::remediation::{Remediation, State};
 
 use crate::auth::require_operator;
 use crate::auth::token::AuthClaims;
-use crate::errors::{ApiError, ApiPath};
+use crate::errors::{ApiError, ApiJson, ApiPath};
+use crate::remediator::Remediator;
 use crate::store::EstateStore;
 
 #[derive(Serialize)]
@@ -28,36 +29,46 @@ pub async fn get_remediations(
     })
 }
 
-/// Commands are refused until they reach agents, so the console never shows a migration that did
-/// not happen. Once wired, the agent enforces the lifecycle: forward one step at a time, back to
-/// any earlier state, and never back once the service is non-downgradable.
-pub(crate) fn not_wired(what: String) -> (StatusCode, Json<ApiError>) {
-    ApiError::not_implemented(format!("{what}: commands do not reach agents yet"))
-}
+type Answer = Result<Json<Remediation>, (StatusCode, Json<ApiError>)>;
 
-/// `POST /api/remediations/{id}/stage` — will return the updated `Remediation`.
+/// `POST /api/remediations/{id}/stage`. Each command answers once the agent has, with the state
+/// it left the service in, so the console never shows a migration that did not happen.
 pub async fn stage_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
-) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
+    Extension(remediator): Extension<Arc<dyn Remediator>>,
+) -> Answer {
     require_operator(&claims)?;
-    Err(not_wired(format!("staging remediation {id}")))
+    let done = remediator.stage(id, &claims.sub).await;
+    done.map(Json).map_err(|e| e.into_response())
 }
 
-/// `POST /api/remediations/{id}/promote` — will return the updated `Remediation`.
+/// `POST /api/remediations/{id}/promote`: one step forward.
 pub async fn promote_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
-) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
+    Extension(remediator): Extension<Arc<dyn Remediator>>,
+) -> Answer {
     require_operator(&claims)?;
-    Err(not_wired(format!("promoting remediation {id}")))
+    let done = remediator.promote(id, &claims.sub).await;
+    done.map(Json).map_err(|e| e.into_response())
 }
 
-/// `POST /api/remediations/{id}/rollback` — will return the updated `Remediation`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackRequest {
+    /// Any state earlier than the current one.
+    pub to: State,
+}
+
+/// `POST /api/remediations/{id}/rollback` with `{"to": "<state>"}`.
 pub async fn rollback_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
-) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
+    Extension(remediator): Extension<Arc<dyn Remediator>>,
+    ApiJson(body): ApiJson<RollbackRequest>,
+) -> Answer {
     require_operator(&claims)?;
-    Err(not_wired(format!("rolling back remediation {id}")))
+    let done = remediator.rollback(id, body.to, &claims.sub).await;
+    done.map(Json).map_err(|e| e.into_response())
 }

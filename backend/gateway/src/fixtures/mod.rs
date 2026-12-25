@@ -195,6 +195,9 @@ pub fn migration_event() -> MigrationEvent {
         service_id: SVC_A_443,
         from: State::Discovered,
         to: State::Staged,
+        non_downgradable: false,
+        actor: "test-operator".into(),
+        success: true,
         at: Utc::now(),
     }
 }

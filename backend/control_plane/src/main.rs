@@ -10,11 +10,17 @@ use gateway::auth::service::TokenService;
 use gateway::monitor::HandshakeMonitor;
 use gateway::store::InMemoryEstateStore;
 use gateway::AllowedOrigin;
+use sentinella_control_plane::orchestrator::remediator::TemporalRemediator;
+use sentinella_control_plane::orchestrator::workflow::{MigrationActivities, MigrationWorkflow};
+use sentinella_control_plane::orchestrator::TASK_QUEUE;
 use sentinella_control_plane::{
     agents::Agents, authorizer::Authorizer, config::Config, grpc, ledger::service::LedgerService,
     store::PgStore,
 };
 use sentinella_crypto::signing::SigningKey;
+use temporalio_client::envconfig::LoadClientConfigProfileOptions;
+use temporalio_client::{Client, ClientOptions, Connection};
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -27,7 +33,9 @@ const USAGE: &str = "usage: sentinella-control-plane <config-dir> <agent-addr> <
   console-addr    where the console API listens, e.g. 127.0.0.1:3000
   console-origin  the Origin browsers send from the console, e.g. http://localhost:5173
 Operators sign in with the passwords that sentinella-operator gives them. Set SENTINELLA_DEV_LOGINS=1 to
-accept the gateway's built-in test accounts instead. Never do so beyond your own machine.";
+accept the gateway's built-in test accounts instead. Never do so beyond your own machine.
+Commands to agents run as Temporal workflows: TEMPORAL_ADDRESS says where Temporal is (localhost:7233
+by default), and `temporal server start-dev` runs one.";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -96,14 +104,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map_err(|e| e.to_string())?;
 
     let authorizer = Arc::new(Authorizer::new(scope));
-    let agents = Agents::new(authorizer.clone(), ca.clone(), identity.clone());
+    let agents = Arc::new(Agents::new(
+        authorizer.clone(),
+        ca.clone(),
+        identity.clone(),
+    ));
+
+    let (temporal_connection, temporal_options) =
+        ClientOptions::load_from_config(LoadClientConfigProfileOptions::default())?;
+    let temporal = Connection::connect(temporal_connection).await.map_err(|e| {
+        format!("cannot reach Temporal: {e}. Start one with `temporal server start-dev`, or set TEMPORAL_ADDRESS")
+    })?;
+    let temporal = Client::new(temporal, temporal_options)?;
 
     // The watcher publishes validated handshake events to all interested subscribers.
     let (handshakes, _) = broadcast::channel(4096);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let monitor = Arc::new(HandshakeMonitor::new());
 
-    let watcher = tokio::spawn(Arc::new(agents).watch_with_monitor(
+    let watcher = tokio::spawn(agents.clone().watch_with_monitor(
         handshakes.clone(),
         monitor.clone(),
         shutdown_rx.clone(),
@@ -111,6 +130,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Migration events go out on the console's stream.
     let (migration_events, _migration_rx) = broadcast::channel(4096);
+
+    let runtime = Runtime::from_current_tokio(Default::default())?;
+    let activities = MigrationActivities {
+        agents,
+        ledger: ledger.clone(),
+        store: store.clone(),
+        events: migration_events.clone(),
+    };
+    let worker = WorkerOptions::new(TASK_QUEUE)
+        .register_workflow::<MigrationWorkflow>()?
+        .register_activities(activities)
+        .build();
+    let mut worker = Worker::new(&runtime, temporal.clone(), worker)?;
+    let stop_worker = worker.shutdown_handle();
 
     let logins: Arc<dyn CredentialStore> = match std::env::var("SENTINELLA_DEV_LOGINS").as_deref() {
         Ok("1") => {
@@ -140,6 +173,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         estate_store: Arc::new(InMemoryEstateStore::new()),
         ledger_store: ledger,
         handshake_monitor: monitor,
+        remediator: Arc::new(TemporalRemediator::new(temporal, store.clone())),
     })
     .layer(TraceLayer::new_for_http());
 
@@ -169,10 +203,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .map_err(|error| error.to_string())
     });
 
-    // Either server stopping stops the process, rather than leaving half a control plane running.
+    // Either server or the worker stopping stops the process, rather than leaving half a control
+    // plane running. The worker runs here because its future cannot move between threads.
     let mut server_error = None;
+    let working = worker.run();
+    tokio::pin!(working);
+    let mut worked = None;
 
     tokio::select! {
+        result = &mut working => {
+            server_error = Some(format!("the Temporal worker stopped: {result:?}"));
+            worked = Some(());
+        }
         signal = tokio::signal::ctrl_c() => {
             if let Err(error) = signal {
                 server_error = Some(error.to_string());
@@ -188,6 +230,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let _ = shutdown_tx.send(true);
+    stop_worker();
+    if worked.is_none() {
+        if let Err(error) = working.await {
+            server_error.get_or_insert(error.to_string());
+        }
+    }
 
     while let Some(result) = servers.join_next().await {
         match result {

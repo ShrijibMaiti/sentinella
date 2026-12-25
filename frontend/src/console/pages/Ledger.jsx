@@ -1,8 +1,8 @@
-import { BookLock, HeartPulse } from 'lucide-react'
+import { BadgeCheck, BookLock, HeartPulse, ShieldX } from 'lucide-react'
 import { STATE_LABEL, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
 import { summarize } from '../../lib/handshakes.js'
-import { useEstate, useHealth, useLedger } from '../data.js'
+import { useEstate, useHealth, useLedger, useLedgerKey, useVerifiedEntry } from '../data.js'
 import { useLive } from '../live.jsx'
 import { Empty, Loaded, Node, PageHead, QueryError, Skeleton, Well } from '../ui.jsx'
 
@@ -89,8 +89,43 @@ function HealthPanel() {
   )
 }
 
+/** One entry, as its own leaf says, once the browser has checked it. */
+function LedgerEntry({ entry, publicKey }) {
+  const check = useVerifiedEntry(entry, publicKey)
+  const verified = check.data?.verified
+  const event = check.data?.event ?? entry.event
+  return (
+    <Well className="flex-wrap">
+      <span className="text-faint tabular-nums">#{entry.index}</span>
+      <span className="min-w-0 truncate">
+        {event.from === event.to ? STATE_LABEL[event.to] : `${STATE_LABEL[event.from]} → ${STATE_LABEL[event.to]}`}
+        {event.non_downgradable && ' · refuses classical'}
+        {!event.success && ' · failed'}
+        <span className="text-muted"> · {event.actor}</span>
+      </span>
+      <span className="ml-auto flex items-center gap-2">
+        {!publicKey || check.isPending ? (
+          <span className="text-faint">checking…</span>
+        ) : verified ? (
+          <span className="flex items-center gap-1 text-ink" title="Its proof leads to the tree head, and both the Ed25519 and the ML-DSA-65 signature on that hold">
+            <BadgeCheck aria-hidden="true" className="size-3.5" />
+            verified
+          </span>
+        ) : (
+          <span className="flex items-center gap-1 text-refused">
+            <ShieldX aria-hidden="true" className="size-3.5" />
+            {check.isError ? `not checked: ${check.error.message}` : 'does not verify'}
+          </span>
+        )}
+        <span className="text-faint">{ago(entry.recorded_at)}</span>
+      </span>
+    </Well>
+  )
+}
+
 function LedgerTimeline() {
   const ledger = useLedger()
+  const key = useLedgerKey()
   if (ledger.error?.status === 501) {
     return (
       <Node icon={BookLock} title="Ledger" aside="in development" bodyClassName="space-y-2 p-4">
@@ -109,18 +144,12 @@ function LedgerTimeline() {
             <ol className="space-y-1.5">
               {page.items.map((entry) => (
                 <li key={entry.id}>
-                  <Well>
-                    <span className="text-faint tabular-nums">#{entry.index}</span>
-                    <span className="truncate">
-                      {STATE_LABEL[entry.event.from]} → {STATE_LABEL[entry.event.to]}
-                    </span>
-                    <span className="ml-auto text-faint">{ago(entry.recorded_at)}</span>
-                  </Well>
+                  <LedgerEntry entry={entry} publicKey={key.data} />
                 </li>
               ))}
             </ol>
           ) : (
-            <Empty title="No entries yet">Every stage, promotion and rollback is recorded here and signed.</Empty>
+            <Empty title="No entries yet">Every command an agent answers is recorded here and signed, and this page checks each entry itself.</Empty>
           )
         }
       </Loaded>
