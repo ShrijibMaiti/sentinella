@@ -207,7 +207,7 @@ function DependencyGraph({ graph, rows }) {
 
 export default function Estate() {
   const estate = useEstate()
-  const findings = useFindings()
+  const findings = useFindings({ complete: true })
   const graph = useGraph()
   const remediations = useRemediations()
   const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
