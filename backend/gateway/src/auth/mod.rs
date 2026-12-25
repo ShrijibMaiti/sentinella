@@ -1,8 +1,10 @@
 pub mod credentials;
+pub mod password;
 pub mod refresh_store;
 pub mod revocation;
 pub mod roles;
 pub mod service;
+pub mod store_error;
 pub mod token;
 
 use axum::{http::StatusCode, Json};

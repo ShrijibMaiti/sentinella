@@ -92,12 +92,22 @@ where
                 )
             })?;
 
-        if revocation_store.is_revoked(&verified.jti) {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "token_revoked",
-                "Access token has been revoked",
-            ));
+        match revocation_store.is_revoked(&verified.jti).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "token_revoked",
+                    "Access token has been revoked",
+                ));
+            }
+            Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_store_unavailable",
+                    "Authentication service is temporarily unavailable",
+                ));
+            }
         }
 
         Ok(AuthClaims {
