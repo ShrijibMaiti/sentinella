@@ -162,7 +162,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             result.map(|_| ())
         }
 
-        signal = tokio::signal::ctrl_c() => {
+        signal = stop_requested() => {
             signal?;
             info!("Shutdown signal received.");
 
@@ -190,6 +190,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// A proxied connection takes two descriptors, and the usual limit is 1024.
+/// Ctrl-C, or SIGTERM, which is what systemd, `docker stop` and Kubernetes send.
+async fn stop_requested() -> std::io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
 fn raise_file_limit() {
     let mut limit = libc::rlimit {
         rlim_cur: 0,

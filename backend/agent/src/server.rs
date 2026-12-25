@@ -28,6 +28,7 @@ struct Service {
     /// Name in the control plane's certificate. Other agents have certificates from the same CA.
     control_plane: String,
     remediator: Arc<Remediator>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl Service {
@@ -92,7 +93,12 @@ impl Agent for Service {
                 std::future::ready(output)
             });
 
-        Ok(Response::new(Box::pin(events)))
+        // Serving stops only once every call has ended, and this one would not otherwise.
+        let mut shutdown = self.shutdown.clone();
+        let stopping = async move {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+        };
+        Ok(Response::new(Box::pin(events.take_until(stopping))))
     }
 }
 fn event(brokered: Brokered, host_id: uuid::Uuid) -> HandshakeEvent {
@@ -127,6 +133,7 @@ pub async fn serve(
     let service = Service {
         control_plane,
         remediator,
+        shutdown: shutdown.clone(),
     };
 
     Server::builder()

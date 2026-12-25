@@ -37,6 +37,18 @@ accept the gateway's built-in test accounts instead. Never do so beyond your own
 Commands to agents run as Temporal workflows: TEMPORAL_ADDRESS says where Temporal is (localhost:7233
 by default), and `temporal server start-dev` runs one.";
 
+/// How long open connections get to finish once the control plane is stopping.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ctrl-C, or SIGTERM, which is what systemd, `docker stop` and Kubernetes send.
+async fn stop_requested() -> std::io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     sentinella_telemetry::init()?;
@@ -214,7 +226,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             server_error = Some(format!("the Temporal worker stopped: {result:?}"));
             worked = Some(());
         }
-        signal = tokio::signal::ctrl_c() => {
+        signal = stop_requested() => {
             if let Err(error) = signal {
                 server_error = Some(error.to_string());
             }
@@ -236,20 +248,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    while let Some(result) = servers.join_next().await {
-        match result {
-            Ok(Err(error)) => {
-                if server_error.is_none() {
-                    server_error = Some(error);
+    // A console's live stream stays open until its token expires, so connections get a moment to
+    // finish and are then cut; browsers reconnect to whichever control plane comes up next.
+    let drained = tokio::time::timeout(DRAIN, async {
+        while let Some(result) = servers.join_next().await {
+            match result {
+                Ok(Err(error)) => {
+                    server_error.get_or_insert(error);
                 }
-            }
-            Err(error) => {
-                if server_error.is_none() {
-                    server_error = Some(error.to_string());
+                Err(error) => {
+                    server_error.get_or_insert(error.to_string());
                 }
+                Ok(Ok(())) => {}
             }
-            Ok(Ok(())) => {}
         }
+    });
+    if drained.await.is_err() {
+        warn!(?DRAIN, "connections still open, closing them");
+        servers.abort_all();
     }
 
     watcher.await?;
