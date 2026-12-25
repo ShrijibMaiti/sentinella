@@ -56,11 +56,11 @@ pub struct RouterConfig {
     pub credential_store: Arc<dyn CredentialStore>,
     pub estate_store: Arc<dyn EstateStore>,
     pub ledger_store: Arc<dyn LedgerStore>,
-    pub ledger_public_key: Arc<String>,
     pub handshake_monitor: Arc<monitor::HandshakeMonitor>,
 }
 
-/// Builds the gateway router with default empty ledger data.
+/// Builds the gateway router with no ledger and no migration events, as the standalone gateway
+/// and the tests run it.
 pub fn router(
     handshakes: broadcast::Sender<HandshakeEvent>,
     token_service: Arc<TokenService>,
@@ -81,8 +81,7 @@ pub fn router(
         allowed_origin,
         credential_store,
         estate_store,
-        ledger_store: Arc::new(crate::ledger_store::EmptyLedgerStore),
-        ledger_public_key: Arc::new(String::new()),
+        ledger_store: Arc::new(crate::ledger_store::NoLedger),
         handshake_monitor: Arc::new(monitor::HandshakeMonitor::new()),
     })
 }
@@ -99,12 +98,12 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         credential_store,
         estate_store,
         ledger_store,
-        ledger_public_key,
         handshake_monitor,
     } = config;
 
     handshake_monitor.start(handshakes.subscribe());
 
+    // Every route but health and auth needs a signed-in user: each handler takes `AuthClaims`.
     Router::new()
         // Estate
         .route("/api/estate", get(routes::estate::get_estate))
@@ -158,7 +157,6 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         // Health and SSE
         .route("/api/health", get(routes::health::health_check))
         .route("/api/stream", get(sse::event_stream))
-        .route("/api/migrations/stream", get(sse::migration_event_stream))
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(handshakes)
@@ -170,7 +168,6 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         .layer(Extension(credential_store))
         .layer(Extension(estate_store))
         .layer(Extension(ledger_store))
-        .layer(Extension(ledger_public_key))
         .layer(Extension(handshake_monitor))
 }
 
@@ -239,6 +236,14 @@ mod tests {
         response
     }
 
+    fn viewer_token() -> String {
+        use crate::auth::roles::Role;
+        test_token_service()
+            .issue("test-viewer", &Role::Viewer)
+            .unwrap()
+            .0
+    }
+
     async fn request_with_sender(
         method: Method,
         uri: &str,
@@ -260,6 +265,7 @@ mod tests {
                 .method(method)
                 .uri(uri)
                 .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", viewer_token()))
                 .body(Body::from(body.to_owned()))
                 .unwrap(),
         )
@@ -375,6 +381,7 @@ mod tests {
             (Method::GET, "/api/plan-items"),
             (Method::GET, "/api/remediations"),
             (Method::GET, "/api/ledger"),
+            (Method::GET, "/api/ledger/public-key"),
             (Method::GET, "/api/health"),
             (Method::POST, "/api/auth/login"),
             (Method::POST, "/api/auth/refresh"),
@@ -425,21 +432,11 @@ mod tests {
 
             let (status, body) = request(method.clone(), uri, "{}").await;
 
-            if uri == "/api/ledger" {
-                // The route is registered, but the default EmptyLedgerStore
-                // intentionally returns NOT_FOUND when the ledger is empty.
-                assert_eq!(
-                    status,
-                    StatusCode::NOT_FOUND,
-                    "{method} {uri} should report an empty ledger"
-                );
-            } else {
-                assert_ne!(
-                    status,
-                    StatusCode::NOT_FOUND,
-                    "{method} {uri} was not registered"
-                );
-            }
+            assert_ne!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} {uri} was not registered"
+            );
 
             assert_ne!(
                 status,
@@ -455,11 +452,10 @@ mod tests {
             }
         }
 
-        // Validate the expanded health response contract.
-        let (status, body) = request(Method::GET, "/api/health", "").await;
+        // Validate the expanded health response contract, as an anonymous caller sees it.
+        let (status, health) =
+            health_request_with_auth(None, test_token_service(), test_revocation_store()).await;
         assert_eq!(status, StatusCode::OK);
-
-        let health: serde_json::Value = serde_json::from_str(&body).unwrap();
 
         assert!(health["status"].is_string());
         assert!(health["version"].is_string());
@@ -863,6 +859,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_read_needs_a_login() {
+        for uri in [
+            "/api/estate",
+            "/api/estate/graph",
+            "/api/coverage",
+            "/api/cbom/export",
+            "/api/findings",
+            "/api/findings/66666666-6666-6666-6666-666666666666",
+            "/api/plan-items",
+            "/api/remediations",
+            "/api/ledger",
+            "/api/ledger/public-key",
+            "/api/ledger/66666666-6666-6666-6666-666666666666/proof",
+        ] {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            let response = router(
+                tx,
+                test_token_service(),
+                test_revocation_store(),
+                test_refresh_token_store(),
+                test_allowed_origin(),
+                test_credential_store(),
+                test_estate_store(),
+            )
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_are_refused_until_they_reach_agents() {
+        use crate::auth::roles::Role;
+
+        let (operator, _) = test_token_service()
+            .issue("test-operator", &Role::Operator)
+            .unwrap();
+        for (uri, body) in [
+            (
+                "/api/remediations/77777777-7777-7777-7777-777777777777/stage",
+                "",
+            ),
+            (
+                "/api/remediations/77777777-7777-7777-7777-777777777777/promote",
+                "",
+            ),
+            (
+                "/api/remediations/77777777-7777-7777-7777-777777777777/rollback",
+                "",
+            ),
+            (
+                "/api/policy/33333333-3333-3333-3333-333333333333/non-downgradable",
+                r#"{"non_downgradable":true}"#,
+            ),
+        ] {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            let response = router(
+                tx,
+                test_token_service(),
+                test_revocation_store(),
+                test_refresh_token_store(),
+                test_allowed_origin(),
+                test_credential_store(),
+                test_estate_store(),
+            )
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {operator}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
     async fn stream_requires_authentication() {
         // An unauthenticated request must never reach the stream.
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
@@ -982,7 +1060,9 @@ mod tests {
             exp: 0, // Unix epoch: unambiguously in the past.
         };
 
-        let sse_response = event_stream(already_expired, State(tx)).await;
+        let (migrations, _) = tokio::sync::broadcast::channel(16);
+        let sse_response =
+            event_stream(already_expired, State(tx), axum::Extension(migrations)).await;
         let mut body = sse_response.into_response().into_body();
 
         // The stream should end (no more frames) almost immediately, not run forever.

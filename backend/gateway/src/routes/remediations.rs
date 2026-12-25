@@ -19,6 +19,7 @@ pub struct RemediationsPage {
 
 /// `GET /api/remediations` — `{items, next_cursor}`.
 pub async fn get_remediations(
+    _claims: AuthClaims,
     Extension(store): Extension<Arc<dyn EstateStore>>,
 ) -> Json<RemediationsPage> {
     Json(RemediationsPage {
@@ -27,48 +28,36 @@ pub async fn get_remediations(
     })
 }
 
-// TODO(Day 3+): replace fixture-backed state transitions with calls into
-// Mainak's orchestrator. These currently compute the "as if" result without
-// persisting anything.
+/// Commands are refused until they reach agents, so the console never shows a migration that did
+/// not happen. Once wired, the agent enforces the lifecycle: forward one step at a time, back to
+/// any earlier state, and never back once the service is non-downgradable.
+pub(crate) fn not_wired(what: String) -> (StatusCode, Json<ApiError>) {
+    ApiError::not_implemented(format!("{what}: commands do not reach agents yet"))
+}
 
-/// `POST /api/remediations/:id/stage` — returns the updated `Remediation`.
+/// `POST /api/remediations/{id}/stage` — will return the updated `Remediation`.
 pub async fn stage_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
 ) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
     require_operator(&claims)?;
-    crate::fixtures::stage_remediation(id)
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError::bad_request(format!(
-                "remediation {id} cannot be staged from its current state"
-            ))
-        })
+    Err(not_wired(format!("staging remediation {id}")))
 }
 
-/// `POST /api/remediations/:id/promote` — returns the updated `Remediation`.
+/// `POST /api/remediations/{id}/promote` — will return the updated `Remediation`.
 pub async fn promote_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
 ) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
     require_operator(&claims)?;
-    crate::fixtures::promote_remediation(id)
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError::not_found(format!("no valid promotion available for remediation {id}"))
-        })
+    Err(not_wired(format!("promoting remediation {id}")))
 }
 
-/// `POST /api/remediations/:id/rollback` — returns the updated `Remediation`.
-/// Rollback is an action, not a state of its own; it returns to the prior state.
+/// `POST /api/remediations/{id}/rollback` — will return the updated `Remediation`.
 pub async fn rollback_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
 ) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
     require_operator(&claims)?;
-    crate::fixtures::rollback_remediation(id)
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError::not_found(format!("no valid rollback available for remediation {id}"))
-        })
+    Err(not_wired(format!("rolling back remediation {id}")))
 }

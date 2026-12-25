@@ -1,4 +1,17 @@
-use crate::ledger_store::LedgerStore;
+//! The transparency ledger. Every byte string here is lowercase hex.
+//!
+//! How a client checks an entry, as the console does:
+//! 1. `leaf` is the exact bytes that were hashed, and `event` is those bytes parsed. Hash the
+//!    bytes, never `event` re-serialized.
+//! 2. Rebuild the root from `SHA256(0x00 || leaf)` and `audit_path` (RFC 9162 §2.1.3.2, with
+//!    nodes `SHA256(0x01 || left || right)`), and compare it with `tree_head.root_hash`.
+//! 3. Check both signatures against the ledger's public key. Each covers the bytes
+//!    `SENTINELLA_LEDGER_TREE_HEAD`, then `0x01`, then `tree_size` as a big-endian u64, then the
+//!    32-byte root, then `timestamp_unix` as a big-endian i64, then `timestamp_nanos` as a
+//!    big-endian u32. Both must verify.
+
+use std::sync::Arc;
+
 use axum::{
     extract::{Extension, Query},
     http::StatusCode,
@@ -8,20 +21,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use sentinella_types::event::MigrationEvent;
 use sentinella_types::scope::DualSignature;
 
+use crate::auth::token::AuthClaims;
 use crate::errors::{ApiError, ApiPath};
-use std::sync::Arc;
+use crate::ledger_store::{LedgerError, LedgerStore};
 
-// --- Gateway-local types (no shared type yet; flagged to Shrijib) ---
-//
-// `DualSignature` in shared/types doesn't derive `Serialize` and, even if it did, a raw
-// `Vec<u8>` serializes as a JSON array of numbers rather than a compact string. Until
-// Shrijib decides the wire encoding (hex vs base64) and whether that belongs on the
-// shared type itself, this module owns the re-encoding at the boundary — it never
-// constructs or mutates a `DualSignature`, only reads one and hex-encodes its bytes.
-
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WireDualSignature {
     pub ed25519: String,
     pub ml_dsa_65: String,
@@ -36,21 +43,24 @@ impl From<&DualSignature> for WireDualSignature {
     }
 }
 
-#[derive(Debug, Serialize)]
+/// A signed commitment to the first `tree_size` entries. The time is two integers because the
+/// signature covers its nanoseconds, which a date string would lose in JavaScript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TreeHead {
     pub tree_size: u64,
-    pub root_hash: String, // hex-encoded RFC 6962 root
-    pub timestamp: DateTime<Utc>,
+    pub root_hash: String,
+    pub timestamp_unix: i64,
+    pub timestamp_nanos: u32,
     pub signature: WireDualSignature,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LedgerEntry {
     pub id: Uuid,
-    pub leaf_index: u64,
-    pub remediation_id: Uuid,
+    pub index: u64,
+    pub leaf: String,
+    pub event: MigrationEvent,
     pub recorded_at: DateTime<Utc>,
-    pub leaf_hash: String, // hex
 }
 
 #[derive(Debug, Serialize)]
@@ -64,222 +74,205 @@ pub struct LedgerPage {
 pub struct InclusionProof {
     pub leaf_index: u64,
     pub tree_size: u64,
-    pub audit_path: Vec<String>, // hex hashes, leaf-to-root
+    pub leaf: String,
+    /// Sibling hashes, leaf to root.
+    pub audit_path: Vec<String>,
+    pub tree_head: TreeHead,
 }
 
-#[derive(Debug, Serialize)]
+/// The raw Ed25519 key (32 bytes) and the raw ML-DSA-65 key (1952 bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LedgerPublicKey {
-    pub public_key: String,
+    pub ed25519: String,
+    pub ml_dsa_65: String,
 }
 
-/// Optional pagination cursor for `GET /api/ledger`.
 #[derive(Debug, Default, Deserialize)]
 pub struct LedgerQuery {
     pub cursor: Option<String>,
 }
 
-/// `GET /api/ledger/public-key` — returns the ledger verification public key.
-pub async fn get_ledger_public_key(
-    Extension(public_key): Extension<Arc<String>>,
-) -> Json<LedgerPublicKey> {
-    Json(LedgerPublicKey {
-        public_key: public_key.as_ref().clone(),
-    })
+fn refuse(error: LedgerError) -> (StatusCode, Json<ApiError>) {
+    match error {
+        LedgerError::Unavailable => ApiError::not_implemented("no ledger runs in this build"),
+        LedgerError::BadCursor => ApiError::bad_request("no such ledger cursor"),
+        LedgerError::NotFound => ApiError::not_found("no ledger entry with that id"),
+    }
 }
 
-/// `GET /api/ledger` — entries and signed tree head.
+/// `GET /api/ledger?cursor=` — entries and the signed tree head that covers them.
 pub async fn get_ledger(
-    Extension(store): Extension<std::sync::Arc<dyn LedgerStore>>,
+    _claims: AuthClaims,
+    Extension(store): Extension<Arc<dyn LedgerStore>>,
     Query(query): Query<LedgerQuery>,
 ) -> Result<Json<LedgerPage>, (StatusCode, Json<ApiError>)> {
-    let page = store
-        .page(query.cursor.as_deref())
-        .ok_or_else(|| ApiError::not_found("ledger page not found"))?;
-
-    Ok(Json(LedgerPage {
-        items: page.items,
-        tree_head: page.tree_head,
-        next_cursor: page.next_cursor,
-    }))
+    let cursor = query
+        .cursor
+        .map(|cursor| cursor.parse::<u64>())
+        .transpose()
+        .map_err(|_| refuse(LedgerError::BadCursor))?;
+    store.page(cursor).map(Json).map_err(refuse)
 }
 
-/// `GET /api/ledger/:id/proof` — Merkle inclusion proof.
+/// `GET /api/ledger/{id}/proof` — the inclusion proof, with the head it was computed against.
 pub async fn get_ledger_proof(
-    Extension(store): Extension<std::sync::Arc<dyn LedgerStore>>,
     ApiPath(id): ApiPath<Uuid>,
+    _claims: AuthClaims,
+    Extension(store): Extension<Arc<dyn LedgerStore>>,
 ) -> Result<Json<InclusionProof>, (StatusCode, Json<ApiError>)> {
-    let proof = store
-        .proof(id)
-        .ok_or_else(|| ApiError::not_found("ledger entry or inclusion proof not found"))?;
+    store.proof(id).map(Json).map_err(refuse)
+}
 
-    Ok(Json(proof))
+/// `GET /api/ledger/public-key` — the key both tree-head signatures verify against.
+pub async fn get_ledger_public_key(
+    _claims: AuthClaims,
+    Extension(store): Extension<Arc<dyn LedgerStore>>,
+) -> Result<Json<LedgerPublicKey>, (StatusCode, Json<ApiError>)> {
+    store.public_key().map(Json).map_err(refuse)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger_store::LedgerPageData;
-    use std::sync::{Arc, Mutex};
+    use crate::auth::roles::Role;
+    use std::sync::Mutex;
 
-    struct MockLedgerStore {
-        page_result: Option<LedgerPageData>,
-        proof_result: Option<InclusionProof>,
-        requested_cursor: Mutex<Option<Option<String>>>,
-    }
-
-    impl LedgerStore for MockLedgerStore {
-        fn page(&self, cursor: Option<&str>) -> Option<LedgerPageData> {
-            *self.requested_cursor.lock().unwrap() = Some(cursor.map(str::to_owned));
-            self.page_result.as_ref().map(|page| LedgerPageData {
-                items: page
-                    .items
-                    .iter()
-                    .map(|entry| LedgerEntry {
-                        id: entry.id,
-                        leaf_index: entry.leaf_index,
-                        remediation_id: entry.remediation_id,
-                        recorded_at: entry.recorded_at,
-                        leaf_hash: entry.leaf_hash.clone(),
-                    })
-                    .collect(),
-                tree_head: TreeHead {
-                    tree_size: page.tree_head.tree_size,
-                    root_hash: page.tree_head.root_hash.clone(),
-                    timestamp: page.tree_head.timestamp,
-                    signature: WireDualSignature {
-                        ed25519: page.tree_head.signature.ed25519.clone(),
-                        ml_dsa_65: page.tree_head.signature.ml_dsa_65.clone(),
-                    },
-                },
-                next_cursor: page.next_cursor.clone(),
-            })
-        }
-
-        fn proof(&self, _id: Uuid) -> Option<InclusionProof> {
-            self.proof_result.as_ref().map(|proof| InclusionProof {
-                leaf_index: proof.leaf_index,
-                tree_size: proof.tree_size,
-                audit_path: proof.audit_path.clone(),
-            })
+    fn claims() -> AuthClaims {
+        AuthClaims {
+            sub: "test-user".into(),
+            role: Role::Viewer,
+            jti: "test-token".into(),
+            exp: Utc::now().timestamp() + 3600,
         }
     }
 
-    fn mock_store(
-        page_result: Option<LedgerPageData>,
-        proof_result: Option<InclusionProof>,
-    ) -> Arc<MockLedgerStore> {
-        Arc::new(MockLedgerStore {
-            page_result,
-            proof_result,
-            requested_cursor: Mutex::new(None),
+    fn head(tree_size: u64) -> TreeHead {
+        TreeHead {
+            tree_size,
+            root_hash: "ab".into(),
+            timestamp_unix: 1_798_000_000,
+            timestamp_nanos: 123_456_789,
+            signature: WireDualSignature {
+                ed25519: "cd".into(),
+                ml_dsa_65: "ef".into(),
+            },
+        }
+    }
+
+    /// Answers `page` with one entry from cursor 0, and `BadCursor` past it.
+    #[derive(Default)]
+    struct OneEntry {
+        asked: Mutex<Vec<Option<u64>>>,
+    }
+
+    impl LedgerStore for OneEntry {
+        fn page(&self, cursor: Option<u64>) -> Result<LedgerPage, LedgerError> {
+            self.asked.lock().unwrap().push(cursor);
+            if cursor.unwrap_or(0) > 0 {
+                return Err(LedgerError::BadCursor);
+            }
+            Ok(LedgerPage {
+                items: vec![LedgerEntry {
+                    id: Uuid::nil(),
+                    index: 0,
+                    leaf: "7b7d".into(),
+                    event: crate::fixtures::migration_event(),
+                    recorded_at: Utc::now(),
+                }],
+                tree_head: head(1),
+                next_cursor: None,
+            })
+        }
+
+        fn proof(&self, _id: Uuid) -> Result<InclusionProof, LedgerError> {
+            Err(LedgerError::NotFound)
+        }
+
+        fn public_key(&self) -> Result<LedgerPublicKey, LedgerError> {
+            Ok(LedgerPublicKey {
+                ed25519: "01".into(),
+                ml_dsa_65: "02".into(),
+            })
+        }
+    }
+
+    fn ext(store: &Arc<OneEntry>) -> Extension<Arc<dyn LedgerStore>> {
+        Extension(store.clone())
+    }
+
+    fn query(cursor: Option<&str>) -> Query<LedgerQuery> {
+        Query(LedgerQuery {
+            cursor: cursor.map(str::to_owned),
         })
     }
 
-    fn sample_page() -> LedgerPageData {
-        LedgerPageData {
-            items: vec![LedgerEntry {
-                id: Uuid::new_v4(),
-                leaf_index: 0,
-                remediation_id: Uuid::new_v4(),
-                recorded_at: Utc::now(),
-                leaf_hash: "abcd".to_string(),
-            }],
-            tree_head: TreeHead {
-                tree_size: 1,
-                root_hash: "1234".to_string(),
-                timestamp: Utc::now(),
-                signature: WireDualSignature {
-                    ed25519: "ed25519".to_string(),
-                    ml_dsa_65: "ml-dsa".to_string(),
-                },
-            },
-            next_cursor: Some("1".to_string()),
+    #[tokio::test]
+    async fn serves_a_page_with_its_signed_head_and_forwards_the_cursor() {
+        let store = Arc::new(OneEntry::default());
+        let page = get_ledger(claims(), ext(&store), query(Some("0")))
+            .await
+            .unwrap();
+
+        assert_eq!(page.0.items.len(), 1);
+        assert_eq!(page.0.tree_head, head(1));
+        assert_eq!(*store.asked.lock().unwrap(), [Some(0)]);
+    }
+
+    #[tokio::test]
+    async fn a_cursor_that_is_not_an_index_is_refused_before_the_store_is_asked() {
+        let store = Arc::new(OneEntry::default());
+        let (status, body) = get_ledger(claims(), ext(&store), query(Some("abc")))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0.error.code, "invalid_request");
+        assert!(store.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cursor_past_the_end_is_a_bad_request() {
+        let store = Arc::new(OneEntry::default());
+        let (status, _) = get_ledger(claims(), ext(&store), query(Some("7")))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_entry_has_no_proof() {
+        let (status, body) =
+            get_ledger_proof(ApiPath(Uuid::new_v4()), claims(), ext(&Arc::default()))
+                .await
+                .unwrap_err();
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body.0.error.code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_public_key_has_both_halves() {
+        let key = get_ledger_public_key(claims(), ext(&Arc::default()))
+            .await
+            .unwrap();
+
+        assert_eq!(key.0.ed25519, "01");
+        assert_eq!(key.0.ml_dsa_65, "02");
+    }
+
+    #[tokio::test]
+    async fn without_a_ledger_every_read_is_not_implemented() {
+        let none = || Extension(Arc::new(crate::ledger_store::NoLedger) as Arc<dyn LedgerStore>);
+
+        let page = get_ledger(claims(), none(), query(None)).await.unwrap_err();
+        let proof = get_ledger_proof(ApiPath(Uuid::nil()), claims(), none())
+            .await
+            .unwrap_err();
+        let key = get_ledger_public_key(claims(), none()).await.unwrap_err();
+
+        for (status, _) in [page, proof, key] {
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
         }
-    }
-
-    #[tokio::test]
-    async fn get_ledger_public_key_returns_configured_key() {
-        let expected_key = "abcdef0123456789".to_string();
-
-        let result = get_ledger_public_key(Extension(Arc::new(expected_key.clone()))).await;
-
-        assert_eq!(result.0.public_key, expected_key);
-    }
-
-    #[tokio::test]
-    async fn get_ledger_returns_page_and_forwards_cursor() {
-        let store = mock_store(Some(sample_page()), None);
-        let extension = Extension(store.clone() as Arc<dyn LedgerStore>);
-
-        let result = get_ledger(
-            extension,
-            Query(LedgerQuery {
-                cursor: Some("25".to_string()),
-            }),
-        )
-        .await;
-
-        let response = result.expect("ledger page should be returned");
-        assert_eq!(response.0.items.len(), 1);
-        assert_eq!(response.0.tree_head.tree_size, 1);
-        assert_eq!(response.0.next_cursor.as_deref(), Some("1"));
-        assert_eq!(
-            *store.requested_cursor.lock().unwrap(),
-            Some(Some("25".to_string()))
-        );
-    }
-
-    #[tokio::test]
-    async fn get_ledger_returns_not_found_when_page_is_missing() {
-        let store = mock_store(None, None);
-
-        let result = get_ledger(
-            Extension(store as Arc<dyn LedgerStore>),
-            Query(LedgerQuery::default()),
-        )
-        .await;
-
-        let (status, body) = result.expect_err("missing page should return an error");
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body.0.error.code, "not_found");
-    }
-
-    #[tokio::test]
-    async fn get_ledger_proof_returns_inclusion_proof() {
-        let expected_id = Uuid::new_v4();
-        let store = mock_store(
-            None,
-            Some(InclusionProof {
-                leaf_index: 2,
-                tree_size: 5,
-                audit_path: vec!["abcd".to_string()],
-            }),
-        );
-
-        let result = get_ledger_proof(
-            Extension(store as Arc<dyn LedgerStore>),
-            ApiPath(expected_id),
-        )
-        .await;
-
-        let response = result.expect("proof should be returned");
-        assert_eq!(response.0.leaf_index, 2);
-        assert_eq!(response.0.tree_size, 5);
-        assert_eq!(response.0.audit_path, vec!["abcd".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn get_ledger_proof_returns_not_found_for_missing_entry() {
-        let store = mock_store(None, None);
-
-        let result = get_ledger_proof(
-            Extension(store as Arc<dyn LedgerStore>),
-            ApiPath(Uuid::new_v4()),
-        )
-        .await;
-
-        let (status, body) = result.expect_err("missing proof should return an error");
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body.0.error.code, "not_found");
     }
 }
