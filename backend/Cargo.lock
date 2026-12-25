@@ -2428,6 +2428,7 @@ dependencies = [
  "chrono",
  "futures",
  "gateway",
+ "hex",
  "prost",
  "sentinella-crypto",
  "sentinella-proto",

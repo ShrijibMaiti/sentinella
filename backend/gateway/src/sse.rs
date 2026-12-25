@@ -2,14 +2,14 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::{
-    extract::State,
+    extract::{Extension, State},
     response::sse::{Event, KeepAlive, Sse},
 };
 use futures_util::{Stream, StreamExt};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
-use sentinella_types::event::HandshakeEvent;
+use sentinella_types::event::{HandshakeEvent, MigrationEvent};
 
 use crate::auth::token::AuthClaims;
 
@@ -26,11 +26,60 @@ fn time_until_expiry(exp: i64) -> Duration {
 /// `crate::router`. Each SSE client calls `.subscribe()` independently.
 pub type HandshakePublisher = broadcast::Sender<HandshakeEvent>;
 
+/// Shared channel for migration state changes, owned by the embedding application.
+pub type MigrationPublisher = broadcast::Sender<MigrationEvent>;
+
+fn to_migration_sse_event(event: MigrationEvent) -> Result<Event, axum::Error> {
+    Event::default()
+        .event("migration.state_changed")
+        .json_data(&event)
+        .map_err(axum::Error::new)
+}
+
 fn to_sse_event(event: HandshakeEvent) -> Result<Event, axum::Error> {
     Event::default()
         .event("handshake.completed")
         .json_data(&event)
         .map_err(axum::Error::new)
+}
+
+/// Any authenticated role may read migration state changes.
+pub async fn migration_event_stream(
+    claims: AuthClaims,
+    Extension(publisher): Extension<MigrationPublisher>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let receiver = publisher.subscribe();
+
+    let events = BroadcastStream::new(receiver)
+        .scan(false, |already_lagged, item| {
+            if *already_lagged {
+                return std::future::ready(None);
+            }
+
+            let mapped = match item {
+                Ok(event) => match to_migration_sse_event(event) {
+                    Ok(sse_event) => Some(Ok(sse_event)),
+                    Err(_) => None,
+                },
+                Err(BroadcastStreamRecvError::Lagged(_)) => {
+                    *already_lagged = true;
+                    None
+                }
+            };
+
+            std::future::ready(Some(mapped))
+        })
+        .take_while(|item| std::future::ready(item.is_some()))
+        .filter_map(|item| async move { item });
+
+    let expiry = tokio::time::sleep(time_until_expiry(claims.exp));
+    let stream = events.take_until(expiry);
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("heartbeat"),
+    )
 }
 
 /// Any authenticated role may read the stream (per Shrijib: viewer and up) — this endpoint
@@ -98,6 +147,77 @@ mod tests {
 
     fn sample_event() -> HandshakeEvent {
         crate::fixtures::handshake_event()
+    }
+
+    fn sample_migration_event() -> MigrationEvent {
+        MigrationEvent {
+            remediation_id: uuid::Uuid::new_v4(),
+            service_id: uuid::Uuid::new_v4(),
+            from: sentinella_types::remediation::State::Discovered,
+            to: sentinella_types::remediation::State::Staged,
+            at: chrono::Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_stream_delivers_serialized_state_change() {
+        let (tx, _rx) = broadcast::channel(16);
+        let response = migration_event_stream(far_future_claims(), Extension(tx.clone())).await;
+        let mut body = response.into_response().into_body();
+
+        tx.send(sample_migration_event()).unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("migration stream timed out")
+            .expect("migration stream ended")
+            .expect("SSE frame error");
+
+        let data = frame.data_ref().expect("expected SSE data frame");
+        let text = String::from_utf8_lossy(data);
+
+        assert!(text.starts_with("event: migration.state_changed"));
+        assert!(text.contains(r#""remediation_id":"#));
+        assert!(text.contains(r#""from":"#));
+        assert!(text.contains(r#""to":"#));
+    }
+
+    #[tokio::test]
+    async fn migration_stream_ends_on_lag_instead_of_skipping_ahead() {
+        let (tx, _rx) = broadcast::channel(2);
+        let response = migration_event_stream(far_future_claims(), Extension(tx.clone())).await;
+        let mut body = response.into_response().into_body();
+
+        tx.send(sample_migration_event()).unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("migration stream timed out")
+            .expect("expected first migration frame")
+            .expect("SSE frame error");
+
+        assert!(
+            first
+                .data_ref()
+                .is_some_and(|data| data.starts_with(b"event: migration.state_changed")),
+            "expected migration state-change event"
+        );
+
+        for _ in 0..10 {
+            tx.send(sample_migration_event()).unwrap();
+        }
+
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = body.frame().await {
+                frame.expect("SSE frame error");
+            }
+        })
+        .await;
+
+        assert!(
+            outcome.is_ok(),
+            "migration stream did not close after broadcast lag"
+        );
     }
 
     #[tokio::test]

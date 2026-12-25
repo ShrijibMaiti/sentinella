@@ -4,7 +4,7 @@ use axum::{http::StatusCode, Extension, Json};
 use serde::Serialize;
 use uuid::Uuid;
 
-use sentinella_types::remediation::{Remediation, State};
+use sentinella_types::remediation::Remediation;
 
 use crate::auth::require_operator;
 use crate::auth::token::AuthClaims;
@@ -37,7 +37,13 @@ pub async fn stage_remediation(
     claims: AuthClaims,
 ) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
     require_operator(&claims)?;
-    advance(id, State::Staged)
+    crate::fixtures::stage_remediation(id)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "remediation {id} cannot be staged from its current state"
+            ))
+        })
 }
 
 /// `POST /api/remediations/:id/promote` — returns the updated `Remediation`.
@@ -65,10 +71,4 @@ pub async fn rollback_remediation(
         .ok_or_else(|| {
             ApiError::not_found(format!("no valid rollback available for remediation {id}"))
         })
-}
-
-fn advance(id: Uuid, to: State) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
-    crate::fixtures::advance_remediation(id, to)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(format!("no remediation with id {id}")))
 }
