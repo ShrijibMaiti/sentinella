@@ -22,7 +22,7 @@ pub struct SignedTreeHead {
 }
 
 impl SignedTreeHead {
-    /// Signs the current non-empty tree using the dedicated ledger signing key.
+    /// Signs the tree as it is now, empty or not, with the dedicated ledger signing key.
     pub fn sign(
         tree: &MerkleTree,
         timestamp: DateTime<Utc>,
@@ -98,11 +98,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_tree_cannot_be_signed() {
+    fn empty_tree_signs_with_size_zero() {
         let key = test_key();
-        let tree = MerkleTree::default();
+        let head = SignedTreeHead::sign(&MerkleTree::default(), test_timestamp(), &key).unwrap();
 
-        assert!(SignedTreeHead::sign(&tree, test_timestamp(), &key).is_err());
+        assert_eq!(head.tree_size, 0);
+        assert!(head.verify(&public_key(&key)).is_ok());
     }
 
     #[test]

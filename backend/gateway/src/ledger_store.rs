@@ -1,40 +1,44 @@
 use uuid::Uuid;
 
-use crate::routes::ledger::{InclusionProof, LedgerEntry, TreeHead};
+use crate::routes::ledger::{InclusionProof, LedgerPage, LedgerPublicKey};
 
-/// Read-only access to the transparency ledger.
-///
-/// The concrete implementation belongs to the Control Plane, which owns
-/// the Merkle tree and dedicated ledger signing key. Gateway only exposes
-/// the resulting entries, signed tree head, and inclusion proofs.
+/// Read access to the transparency ledger. The control plane owns it: it appends entries and signs
+/// a tree head after each one. The gateway only serves what it is given.
 pub trait LedgerStore: Send + Sync {
-    /// Returns a page of ledger entries and the corresponding signed tree head.
-    ///
-    /// `cursor` is an opaque pagination cursor. `None` starts at the first page.
-    fn page(&self, cursor: Option<&str>) -> Option<LedgerPageData>;
+    /// Up to one page of entries starting at `cursor` (an entry index; `None` is the start), with
+    /// the signed tree head that covers them. An empty ledger still has a signed head, of size 0.
+    fn page(&self, cursor: Option<u64>) -> Result<LedgerPage, LedgerError>;
 
-    /// Returns an inclusion proof for the requested ledger entry.
-    fn proof(&self, id: Uuid) -> Option<InclusionProof>;
+    /// The proof that entry `id` is in the tree, with the signed head it was computed against.
+    fn proof(&self, id: Uuid) -> Result<InclusionProof, LedgerError>;
+
+    fn public_key(&self) -> Result<LedgerPublicKey, LedgerError>;
 }
 
-/// Temporary store used by the default router and tests until a real
-/// ledger implementation is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerError {
+    /// No ledger runs here, as in the standalone gateway.
+    Unavailable,
+    /// The cursor names no entry.
+    BadCursor,
+    /// No entry has that id.
+    NotFound,
+}
+
+/// Stands in where no ledger runs: every read answers 501, so nothing looks like an empty ledger.
 #[derive(Debug, Default)]
-pub struct EmptyLedgerStore;
+pub struct NoLedger;
 
-impl LedgerStore for EmptyLedgerStore {
-    fn page(&self, _cursor: Option<&str>) -> Option<LedgerPageData> {
-        None
+impl LedgerStore for NoLedger {
+    fn page(&self, _cursor: Option<u64>) -> Result<LedgerPage, LedgerError> {
+        Err(LedgerError::Unavailable)
     }
 
-    fn proof(&self, _id: Uuid) -> Option<InclusionProof> {
-        None
+    fn proof(&self, _id: Uuid) -> Result<InclusionProof, LedgerError> {
+        Err(LedgerError::Unavailable)
     }
-}
 
-/// Internal page data returned by the ledger store.
-pub struct LedgerPageData {
-    pub items: Vec<LedgerEntry>,
-    pub tree_head: TreeHead,
-    pub next_cursor: Option<String>,
+    fn public_key(&self) -> Result<LedgerPublicKey, LedgerError> {
+        Err(LedgerError::Unavailable)
+    }
 }
