@@ -167,6 +167,24 @@ pub fn remediation_by_id(id: Uuid) -> Option<Remediation> {
     remediations().into_iter().find(|r| r.id == id)
 }
 
+fn can_stage(state: State) -> bool {
+    matches!(state, State::Discovered | State::Staged)
+}
+
+/// Staging is valid only for discovered remediations; repeating it is idempotent.
+pub fn stage_remediation(id: Uuid) -> Option<Remediation> {
+    let remediation = remediation_by_id(id)?;
+    if !can_stage(remediation.state) {
+        return None;
+    }
+
+    match remediation.state {
+        State::Discovered => advance_remediation(id, State::Staged),
+        State::Staged => Some(remediation),
+        _ => None,
+    }
+}
+
 /// Returns the remediation after a valid transition.
 /// This fixture does not persist changes between requests.
 pub fn advance_remediation(id: Uuid, to: State) -> Option<Remediation> {
@@ -185,26 +203,30 @@ pub fn advance_remediation(id: Uuid, to: State) -> Option<Remediation> {
     })
 }
 
+fn next_state(state: State) -> Option<State> {
+    let index = State::ALL
+        .iter()
+        .position(|candidate| *candidate == state)?;
+    State::ALL.get(index.checked_add(1)?).copied()
+}
+
+fn previous_state(state: State) -> Option<State> {
+    let index = State::ALL
+        .iter()
+        .position(|candidate| *candidate == state)?;
+    State::ALL.get(index.checked_sub(1)?).copied()
+}
+
 /// Moves the remediation one step forward in its lifecycle.
 pub fn promote_remediation(id: Uuid) -> Option<Remediation> {
     let remediation = remediation_by_id(id)?;
-    let current_index = State::ALL
-        .iter()
-        .position(|state| *state == remediation.state)?;
-    let next_state = *State::ALL.get(current_index.checked_add(1)?)?;
-
-    advance_remediation(id, next_state)
+    advance_remediation(id, next_state(remediation.state)?)
 }
 
 /// Moves the remediation one step backward in its lifecycle.
 pub fn rollback_remediation(id: Uuid) -> Option<Remediation> {
     let remediation = remediation_by_id(id)?;
-    let current_index = State::ALL
-        .iter()
-        .position(|state| *state == remediation.state)?;
-    let previous_state = *State::ALL.get(current_index.checked_sub(1)?)?;
-
-    advance_remediation(id, previous_state)
+    advance_remediation(id, previous_state(remediation.state)?)
 }
 
 pub fn plan_items() -> Vec<PlanItem> {
@@ -247,5 +269,43 @@ pub fn migration_event() -> MigrationEvent {
         from: State::Discovered,
         to: State::Staged,
         at: Utc::now(),
+    }
+}
+
+#[cfg(test)]
+mod remediation_transition_tests {
+    use super::{can_stage, next_state, previous_state, State};
+
+    #[test]
+    fn staging_only_accepts_discovered_or_staged() {
+        assert!(can_stage(State::Discovered));
+        assert!(can_stage(State::Staged));
+        assert!(!can_stage(State::Hybrid));
+        assert!(!can_stage(State::PqcPreferred));
+        assert!(!can_stage(State::ClassicalDeprecated));
+    }
+
+    #[test]
+    fn promotion_moves_forward_one_state_and_stops_at_the_end() {
+        assert_eq!(next_state(State::Discovered), Some(State::Staged));
+        assert_eq!(next_state(State::Staged), Some(State::Hybrid));
+        assert_eq!(next_state(State::Hybrid), Some(State::PqcPreferred));
+        assert_eq!(
+            next_state(State::PqcPreferred),
+            Some(State::ClassicalDeprecated)
+        );
+        assert_eq!(next_state(State::ClassicalDeprecated), None);
+    }
+
+    #[test]
+    fn rollback_moves_backward_one_state_and_stops_at_the_start() {
+        assert_eq!(previous_state(State::Discovered), None);
+        assert_eq!(previous_state(State::Staged), Some(State::Discovered));
+        assert_eq!(previous_state(State::Hybrid), Some(State::Staged));
+        assert_eq!(previous_state(State::PqcPreferred), Some(State::Hybrid));
+        assert_eq!(
+            previous_state(State::ClassicalDeprecated),
+            Some(State::PqcPreferred)
+        );
     }
 }

@@ -6,10 +6,24 @@ use tokio::sync::{broadcast, watch};
 use gateway::auth::credentials::{CredentialStore, StaticCredentialStore};
 use gateway::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
 use gateway::auth::revocation::{InMemoryRevocationStore, RevocationStore};
+use gateway::auth::roles::Role;
 use gateway::auth::service::TokenService;
 use gateway::store::{EstateStore, InMemoryEstateStore};
 use gateway::AllowedOrigin;
 use tower_http::trace::TraceLayer;
+
+struct NoLogins;
+
+#[async_trait::async_trait]
+impl CredentialStore for NoLogins {
+    async fn authenticate(
+        &self,
+        _username: &str,
+        _password: &str,
+    ) -> Result<Option<(String, Role)>, gateway::auth::store_error::AuthStoreError> {
+        Ok(None)
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -69,7 +83,14 @@ async fn main() {
             .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string()),
     );
 
-    let credential_store: Arc<dyn CredentialStore> = Arc::new(StaticCredentialStore::new());
+    let credential_store: Arc<dyn CredentialStore> =
+        match std::env::var("SENTINELLA_DEV_LOGINS").as_deref() {
+            Ok("1") => {
+                eprintln!("WARNING: development test accounts are enabled.");
+                Arc::new(StaticCredentialStore::new())
+            }
+            _ => Arc::new(NoLogins),
+        };
 
     let estate_store: Arc<dyn EstateStore> = Arc::new(InMemoryEstateStore::new());
 
