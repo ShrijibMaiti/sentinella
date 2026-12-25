@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use gateway::AllowedOrigin;
 use sentinella_control_plane::{
     agents::Agents, authorizer::Authorizer, config::Config, grpc, store::PgStore,
 };
+use sentinella_crypto::signing::SigningKey;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -20,7 +22,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 const USAGE: &str = "usage: sentinella-control-plane <config-dir> <agent-addr> <console-addr> <console-origin>
-  config-dir      holds ca.pem, cert.pem, key.pem, scope.pub, scope.signed and gateway.key
+  config-dir      holds ca.pem, cert.pem, key.pem, scope.pub, scope.signed, gateway.key and ledger.seed
   agent-addr      where agents connect (gRPC over mTLS), e.g. 127.0.0.1:7443
   console-addr    where the console API listens, e.g. 127.0.0.1:3000
   console-origin  the Origin browsers send from the console, e.g. http://localhost:5173
@@ -59,6 +61,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let tokens = TokenService::load_from_file(&key)
         .map_err(|_| format!("{}: must hold exactly 32 random bytes", key.display()))?;
 
+    let ledger_seed_path = Path::new(dir).join("ledger.seed");
+    let ledger_seed = fs::read(&ledger_seed_path).map_err(|_| {
+        format!(
+            "{}: ledger signing seed is required",
+            ledger_seed_path.display()
+        )
+    })?;
+
+    let ledger_key = SigningKey::from_seed(&ledger_seed).map_err(|_| {
+        format!(
+            "{}: must hold exactly {} bytes",
+            ledger_seed_path.display(),
+            SigningKey::SEED_LEN
+        )
+    })?;
+
     let agent_listener = TcpListener::bind(agent_addr).await?;
     let console_listener = TcpListener::bind(console_addr).await?;
 
@@ -74,6 +92,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| "DATABASE_URL must be set (e.g. postgres://user:pass@localhost/sentinella)")?;
+
     let pool = sqlx::PgPool::connect(&database_url).await?;
     sqlx::migrate!("../migrations").run(&pool).await?;
 
@@ -86,7 +105,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let authorizer = Arc::new(Authorizer::new(scope));
     let agents = Agents::new(authorizer.clone(), ca.clone(), identity.clone());
 
-    // Whatever needs every handshake, such as the live stream and the health monitor, subscribes here.
+    // The watcher publishes validated handshake events to all interested subscribers.
     let (handshakes, _) = broadcast::channel(4096);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let monitor = Arc::new(HandshakeMonitor::new());
@@ -97,8 +116,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         shutdown_rx.clone(),
     ));
 
-    // shortcut: no operator store yet (Sneha's auth, waiting on the Postgres schema), so the console
-    // accepts nobody unless test accounts are switched on. Replace NoLogins once that store exists.
+    // Migration events are shared with the gateway's migration SSE endpoint.
+    let (migration_events, _migration_rx) = broadcast::channel(4096);
+
+    // The console accepts nobody unless development test accounts are enabled.
     let logins: Arc<dyn CredentialStore> = match std::env::var("SENTINELLA_DEV_LOGINS").as_deref() {
         Ok("1") => {
             warn!("SENTINELLA_DEV_LOGINS=1: the console accepts the public test accounts");
@@ -107,16 +128,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         _ => Arc::new(NoLogins),
     };
 
-    // shortcut: sessions live in memory, so a restart signs everyone out; and the estate is the
-    // gateway's fixtures until the inventory store implements EstateStore.
-    let console = gateway::router_with_monitor(gateway::RouterConfig {
+    // Share one ledger service between the ledger endpoints and public-key endpoint.
+    let ledger_service =
+        Arc::new(sentinella_control_plane::ledger::service::LedgerService::new(ledger_key));
+
+    let ledger_public_key = Arc::new(hex::encode(ledger_service.public_key().as_bytes()));
+
+    // Sessions and the fixture estate are in memory; the ledger service is shared
+    // with the gateway's read-only ledger endpoints.
+    let console = gateway::router_with_ledger(gateway::RouterConfig {
         handshakes,
+        migration_events,
         token_service: Arc::new(tokens),
         revocation_store: Arc::new(InMemoryRevocationStore::new()),
         refresh_token_store: Arc::new(InMemoryRefreshTokenStore::new()),
         allowed_origin: AllowedOrigin(origin.clone()),
         credential_store: logins,
         estate_store: Arc::new(InMemoryEstateStore::new()),
+        ledger_store: ledger_service,
+        ledger_public_key,
         handshake_monitor: monitor,
     })
     .layer(TraceLayer::new_for_http());
