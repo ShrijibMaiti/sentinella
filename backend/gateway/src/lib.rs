@@ -136,6 +136,7 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
             post(routes::remediations::rollback_remediation),
         )
         // Policy
+        .route("/api/policy/{service}", get(routes::policy::get_policy))
         .route(
             "/api/policy/{service}/non-downgradable",
             post(routes::policy::set_non_downgradable),
@@ -816,6 +817,14 @@ mod tests {
             .unwrap()
             .to_string();
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let body = login_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let bearer = format!("Bearer {}", body["access_token"].as_str().unwrap());
 
         let logout_response = build_router()
             .oneshot(
@@ -823,6 +832,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/auth/logout")
                     .header("origin", "http://127.0.0.1:3000")
+                    .header("authorization", bearer.clone())
                     .header("cookie", cookie_pair.clone())
                     .body(Body::empty())
                     .unwrap(),
@@ -856,6 +866,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(refresh_after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        // Nor the access token it was sent with.
+        let read_after_logout = build_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/estate")
+                    .header("authorization", bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_after_logout.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -872,6 +895,7 @@ mod tests {
             "/api/ledger",
             "/api/ledger/public-key",
             "/api/ledger/66666666-6666-6666-6666-666666666666/proof",
+            "/api/policy/33333333-3333-3333-3333-333333333333",
         ] {
             let (tx, _rx) = tokio::sync::broadcast::channel(1);
             let response = router(
