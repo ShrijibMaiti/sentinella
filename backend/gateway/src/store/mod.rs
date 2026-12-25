@@ -51,6 +51,7 @@ pub trait EstateStore: Send + Sync {
     /// Up to `limit` findings in id order, after the one with id `after`.
     async fn findings(&self, after: Option<Uuid>, limit: usize)
         -> Result<Vec<Finding>, StoreError>;
+    async fn finding_count(&self) -> Result<u64, StoreError>;
     async fn finding_detail(&self, id: Uuid) -> Result<Option<FindingDetail>, StoreError>;
     async fn plan_items(&self) -> Result<Vec<PlanItem>, StoreError>;
     /// The open ones.
@@ -92,6 +93,10 @@ impl EstateStore for InMemoryEstateStore {
         findings.sort_by_key(|f| f.id);
         let after = |f: &Finding| after.is_none_or(|after| f.id > after);
         Ok(findings.into_iter().filter(after).take(limit).collect())
+    }
+
+    async fn finding_count(&self) -> Result<u64, StoreError> {
+        Ok(crate::fixtures::findings().len() as u64)
     }
 
     async fn finding_detail(&self, id: Uuid) -> Result<Option<FindingDetail>, StoreError> {

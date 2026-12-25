@@ -173,6 +173,13 @@ impl EstateStore for PgEstateStore {
         rows.iter().map(finding).collect()
     }
 
+    async fn finding_count(&self) -> Result<u64, StoreError> {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM findings")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count.unsigned_abs())
+    }
+
     async fn finding_detail(&self, id: Uuid) -> Result<Option<FindingDetail>, StoreError> {
         let query = select_findings!("WHERE id = $1");
         let row = sqlx::query(query)
@@ -316,6 +323,7 @@ mod tests {
             "the newest finding's time, not the oldest"
         );
 
+        assert_eq!(store.finding_count().await.unwrap(), 2);
         let first = store.findings(None, 1).await.unwrap();
         assert_eq!(first.len(), 1);
         let rest = store.findings(Some(first[0].id), 10).await.unwrap();

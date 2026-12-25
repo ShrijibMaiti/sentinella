@@ -129,7 +129,7 @@ function FindingDrawer({ id, services, onClose }) {
   )
 }
 
-function CbomBrowser({ findings, services, onOpen }) {
+function CbomBrowser({ findings, total, services, onOpen }) {
   const [params, setParams] = useSearchParams()
   const text = params.get('q') ?? ''
   const set = (key, value) =>
@@ -175,7 +175,7 @@ function CbomBrowser({ findings, services, onOpen }) {
         )}
       </div>
       <p aria-live="polite" className="font-mono text-[11px] text-faint">
-        {shown.length} of {findings.length} findings
+        {shown.length} of {total} findings
       </p>
       {shown.length ? (
         <div className="scroll-table">
@@ -238,7 +238,7 @@ export default function Inventory() {
           <Loaded query={findings} rows={6}>
             {() => (
               <>
-                <CbomBrowser findings={findings.all} services={services} onOpen={setOpen} />
+                <CbomBrowser findings={findings.all} total={findings.total} services={services} onOpen={setOpen} />
                 {findings.hasNextPage && (
                   <button type="button" onClick={() => findings.fetchNextPage()} disabled={findings.isFetchingNextPage} className={`${secondaryButton} mt-3`}>
                     {findings.isFetchingNextPage ? 'Loading…' : 'Load more findings'}
