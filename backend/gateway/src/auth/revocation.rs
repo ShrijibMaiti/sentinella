@@ -88,6 +88,21 @@ impl RevocationStore for PgRevocationStore {
 }
 
 #[cfg(test)]
+mod pg_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_revoked_token_stays_revoked(pool: PgPool) {
+        let store = PgRevocationStore::new(pool);
+        assert!(!store.is_revoked("jti-a").await.unwrap());
+        store.revoke("jti-a").await.unwrap();
+        store.revoke("jti-a").await.unwrap();
+        assert!(store.is_revoked("jti-a").await.unwrap());
+        assert!(!store.is_revoked("jti-b").await.unwrap());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

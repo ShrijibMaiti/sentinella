@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use common::{entry, scope_key, sign_hosts, verify, Agent, Ca, Identity, Operator};
 use rcgen::PKCS_ECDSA_P256_SHA256;
+use rustls::NamedGroup;
+use sentinella_agent::remediation::interposer::events::{self, Events, Outcome};
 use sentinella_agent::remediation::interposer::{policy_byte, PORTS, SHIM};
 use sentinella_agent::remediation::proxy::Policy;
 use sentinella_proto::v1::RemediationClass;
@@ -135,6 +137,45 @@ fn a_server_that_hides_its_connections_follows_port_zero() {
     assert_eq!(groups(port), [HYBRID, X25519, X25519]);
     set(0, Policy::Require);
     assert_eq!(groups(port), [HYBRID, HYBRID, None]);
+}
+
+#[test]
+fn reports_each_handshake_that_it_has_a_policy_for() {
+    let directory = tempfile::tempdir().unwrap();
+    let reports = directory.path().join("events");
+    std::fs::write(&reports, [0; events::LEN]).unwrap();
+    let port = free_port();
+    // Waiting for it to start makes handshakes without a policy, which it leaves alone.
+    let (_server, policies) = start(SERVER, &[port], directory.path());
+    let mut events = Events::new(&File::open(&reports).unwrap()).unwrap();
+
+    policies
+        .write_all_at(&[policy_byte(Some(Policy::Offer))], port.into())
+        .unwrap();
+    assert_eq!(groups(port), [HYBRID, X25519, X25519]);
+    policies
+        .write_all_at(&[policy_byte(Some(Policy::Require))], port.into())
+        .unwrap();
+    assert_eq!(group(port, CLASSICAL), None);
+
+    let (mut seen, started) = (vec![], Instant::now());
+    while seen.len() < 4 && started.elapsed() < Duration::from_secs(10) {
+        let (more, lost) = events.read();
+        assert_eq!(lost, 0);
+        seen.extend(more);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let seen: Vec<_> = seen.iter().map(|s| (s.port, s.group, s.outcome)).collect();
+    let (hybrid, x25519) = (Some(NamedGroup::X25519MLKEM768), Some(NamedGroup::X25519));
+    assert_eq!(
+        seen,
+        [
+            (port, hybrid, Outcome::Succeeded),
+            (port, x25519, Outcome::Succeeded),
+            (port, x25519, Outcome::Succeeded),
+            (port, None, Outcome::Refused),
+        ]
+    );
 }
 
 #[test]
@@ -277,7 +318,19 @@ async fn in_a_machine() {
         o.step(&agent, Staged, Hybrid).await;
         let pid = sh(service.pid);
         assert_ne!(pid, found);
+        // After the agent's own test connections have been passed on.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut handshakes = agent.handshakes();
         assert_eq!(groups(port), [HYBRID, X25519, X25519]);
+        let mut reported = vec![];
+        while reported.len() < 3 {
+            let next = tokio::time::timeout(Duration::from_secs(5), handshakes.recv());
+            let brokered = next.await.expect("the shim reports").unwrap();
+            reported.push((brokered.port, brokered.group, brokered.failure));
+        }
+        let (hybrid, x25519) = (Some(NamedGroup::X25519MLKEM768), Some(NamedGroup::X25519));
+        let succeeded = |group| (port, group, None);
+        assert_eq!(reported, [hybrid, x25519, x25519].map(succeeded));
         o.step(&agent, Hybrid, PqcPreferred).await;
         assert_eq!(groups(port), [HYBRID, HYBRID, X25519]);
         o.step(&agent, PqcPreferred, ClassicalDeprecated).await;

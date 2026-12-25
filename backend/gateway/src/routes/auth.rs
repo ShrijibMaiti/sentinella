@@ -239,6 +239,16 @@ pub async fn logout(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     check_origin(&headers, &allowed_origin)?;
 
+    // The access token sent along stops working now, rather than when it expires.
+    let bearer = headers.get(axum::http::header::AUTHORIZATION);
+    let bearer = bearer.and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
+    if let Some(verified) = bearer.and_then(|token| token_service.verify(token).ok()) {
+        revocation_store
+            .revoke(&verified.jti)
+            .await
+            .map_err(|_| store_unavailable())?;
+    }
+
     if let Some(cookie) = jar.get(REFRESH_COOKIE_NAME) {
         if let Ok(verified) = token_service.verify_refresh(cookie.value()) {
             revocation_store

@@ -2,7 +2,7 @@ use uuid::Uuid;
 
 use sentinella_types::{
     finding::Finding,
-    remediation::{PlanItem, Remediation},
+    remediation::{PlanItem, Policy, Remediation},
     service::{GraphEdge, Host, Service},
 };
 
@@ -36,6 +36,8 @@ pub trait EstateStore: Send + Sync {
     /// Read-only lookup. Does not advance or mutate state — see
     /// `RemediationLifecycle` for that.
     fn remediation_by_id(&self, id: Uuid) -> Option<Remediation>;
+    /// The `policy` row of a service, `None` if no one has set one.
+    fn policy(&self, service_id: Uuid) -> Option<Policy>;
 }
 
 /// Wraps the existing fixture functions. No persistence, no behavior change
@@ -87,6 +89,11 @@ impl EstateStore for InMemoryEstateStore {
 
     fn remediation_by_id(&self, id: Uuid) -> Option<Remediation> {
         crate::fixtures::remediation_by_id(id)
+    }
+
+    /// Nothing can set one yet.
+    fn policy(&self, _service_id: Uuid) -> Option<Policy> {
+        None
     }
 }
 

@@ -1,12 +1,12 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeftRight, ClipboardList, ShieldAlert, Undo2, Zap } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useRef } from 'react'
 import { useSearchParams } from 'react-router'
 import { api } from '../../api/client.js'
 import { CLASS_LABEL, LIFECYCLE, STATE_LABEL, cryptoState, serviceRows } from '../../lib/estate.js'
 import { ago } from '../../lib/format.js'
 import { classReason } from '../../lib/why.js'
-import { canAct, useEstate, useFindings, usePlanItems, useRemediations, useSession } from '../data.js'
+import { canAct, useEstate, useFindings, usePlanItems, usePolicy, useRemediations, useSession } from '../data.js'
 import { Empty, InDevelopment, Loaded, Node, PageHead, QueryError, StateChip, Well, primaryButton, secondaryButton } from '../ui.jsx'
 
 const CLASSES = [
@@ -104,14 +104,16 @@ function MigrationCard({ remediation, name, mayAct }) {
   )
 }
 
-/** Refusing classical clients on one service. The gateway has no read for policy yet, so the setting shows once it is set here. */
+/** Refusing classical clients on one service. */
 function PolicyToggle({ row, mayAct }) {
   const dialog = useRef(null)
-  const [policy, setPolicy] = useState(null)
+  const queryClient = useQueryClient()
+  const current = usePolicy(row.id)
   const set = useMutation({
     mutationFn: (on) => api(`/api/policy/${row.id}/non-downgradable`, { method: 'POST', body: { non_downgradable: on } }),
-    onSuccess: setPolicy,
+    onSuccess: (policy) => queryClient.setQueryData([`/api/policy/${row.id}`], policy),
   })
+  const policy = current.data
   const ready = LIFECYCLE.indexOf(row.lifecycle) >= LIFECYCLE.indexOf('hybrid')
   const choice = set.isPending ? null : policy?.non_downgradable
 
@@ -121,11 +123,15 @@ function PolicyToggle({ row, mayAct }) {
       <span className="text-faint">
         {set.isPending
           ? 'waiting for the gateway…'
-          : policy
-            ? `${policy.non_downgradable ? 'refuses classical' : 'allows classical'} · set by ${policy.set_by} ${ago(policy.set_at)}`
-            : ready
-              ? 'current setting not readable yet'
-              : 'refusing classical is offered once it serves hybrid'}
+          : current.isPending
+            ? 'reading the setting…'
+            : current.isError
+              ? `setting unknown: ${current.error.message}`
+              : policy.set_by
+                ? `${policy.non_downgradable ? 'refuses classical' : 'allows classical'} · set by ${policy.set_by} ${ago(policy.set_at)}`
+                : ready
+                  ? 'allows classical · never changed'
+                  : 'refusing classical is offered once it serves hybrid'}
       </span>
       {mayAct && ready && (
           <fieldset className="flex gap-1" disabled={set.isPending}>
