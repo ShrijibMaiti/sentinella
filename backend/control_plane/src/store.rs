@@ -2,7 +2,7 @@
 
 use sentinella_types::finding::Finding;
 use sentinella_types::id::service_id;
-use sentinella_types::remediation::{Protection, RemediationClass};
+use sentinella_types::remediation::{Protection, RemediationClass, State};
 use sentinella_types::scope::ScopeManifest;
 use sentinella_types::service::{GraphEdge, Service};
 use sqlx::PgPool;
@@ -88,6 +88,61 @@ impl Store for PgStore {
             Discovery::Connection(edge) => self.record_connection(edge).await,
             Discovery::Protection(protection) => self.record_protection(protection).await,
         }
+    }
+}
+
+impl PgStore {
+    /// Opens a new active remediation for a service, or returns the existing
+    /// active one if there already is one (the unique partial index on
+    /// `service_id WHERE closed_at IS NULL` makes this safe to call more than
+    /// once for the same service).
+    pub async fn open_remediation(
+        &self,
+        service_id: Uuid,
+        class: RemediationClass,
+    ) -> Result<Uuid, Error> {
+        let row = sqlx::query!(
+            r#"
+            INSERT INTO remediations (service_id, class)
+            VALUES ($1, $2)
+            ON CONFLICT (service_id) WHERE closed_at IS NULL
+            DO UPDATE SET class = EXCLUDED.class
+            RETURNING id
+            "#,
+            service_id,
+            class.as_str(),
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.id)
+    }
+
+    /// Advances (or rolls back to) a state for an existing remediation.
+    pub async fn update_remediation_state(
+        &self,
+        remediation_id: Uuid,
+        state: State,
+    ) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE remediations SET state = $1, updated_at = now() WHERE id = $2",
+            state.as_str(),
+            remediation_id,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Closes a remediation once it's done (or superseded), freeing the service
+    /// up for a future remediation to open against it.
+    pub async fn close_remediation(&self, remediation_id: Uuid) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE remediations SET closed_at = now() WHERE id = $1",
+            remediation_id,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 
@@ -438,6 +493,163 @@ mod tests {
             Usage::Unknown,
             "x",
             HowFound::ActiveProbe,
+        );
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn open_remediation_is_idempotent_per_service(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        setup(&pool, host_id).await;
+
+        let svc_id = service_id(host_id, 443, Proto::Tcp);
+        store
+            .record(Discovery::Service(Service {
+                id: svc_id,
+                host_id,
+                port: 443,
+                proto: Proto::Tcp,
+                link_type: LinkType::Static,
+                tls_library: None,
+                tls_library_version: None,
+                key_in_hardware: false,
+            }))
+            .await
+            .unwrap();
+
+        let first = store
+            .open_remediation(svc_id, RemediationClass::Proxy)
+            .await
+            .unwrap();
+        let second = store
+            .open_remediation(svc_id, RemediationClass::Proxy)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            first, second,
+            "opening a remediation twice for the same service must not create a second active row"
+        );
+
+        let count = sqlx::query!(
+            "SELECT COUNT(*) as count FROM remediations WHERE service_id = $1 AND closed_at IS NULL",
+            svc_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .count
+        .unwrap();
+
+        assert_eq!(
+            count, 1,
+            "only one active remediation per service is allowed"
+        );
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn update_remediation_state_sets_state(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        setup(&pool, host_id).await;
+
+        let svc_id = service_id(host_id, 443, Proto::Tcp);
+        store
+            .record(Discovery::Service(Service {
+                id: svc_id,
+                host_id,
+                port: 443,
+                proto: Proto::Tcp,
+                link_type: LinkType::Static,
+                tls_library: None,
+                tls_library_version: None,
+                key_in_hardware: false,
+            }))
+            .await
+            .unwrap();
+
+        let remediation_id = store
+            .open_remediation(svc_id, RemediationClass::Proxy)
+            .await
+            .unwrap();
+
+        store
+            .update_remediation_state(remediation_id, State::Staged)
+            .await
+            .unwrap();
+
+        let row = sqlx::query!(
+            "SELECT state, updated_at FROM remediations WHERE id = $1",
+            remediation_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(row.state, State::Staged.as_str());
+        let _ = row.updated_at; // present and non-null by schema; just confirm the query succeeds
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn close_remediation_frees_service_for_a_new_one(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        setup(&pool, host_id).await;
+
+        let svc_id = service_id(host_id, 443, Proto::Tcp);
+        store
+            .record(Discovery::Service(Service {
+                id: svc_id,
+                host_id,
+                port: 443,
+                proto: Proto::Tcp,
+                link_type: LinkType::Static,
+                tls_library: None,
+                tls_library_version: None,
+                key_in_hardware: false,
+            }))
+            .await
+            .unwrap();
+
+        let first = store
+            .open_remediation(svc_id, RemediationClass::Proxy)
+            .await
+            .unwrap();
+
+        store.close_remediation(first).await.unwrap();
+
+        let closed_row = sqlx::query!("SELECT closed_at FROM remediations WHERE id = $1", first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            closed_row.closed_at.is_some(),
+            "closed_at should be set after close_remediation"
+        );
+
+        let second = store
+            .open_remediation(svc_id, RemediationClass::Proxy)
+            .await
+            .unwrap();
+
+        assert_ne!(
+            first, second,
+            "a new remediation should be opened once the prior one is closed"
+        );
+
+        let active_count = sqlx::query!(
+            "SELECT COUNT(*) as count FROM remediations WHERE service_id = $1 AND closed_at IS NULL",
+            svc_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .count
+        .unwrap();
+
+        assert_eq!(
+            active_count, 1,
+            "only the new remediation should be active after the old one was closed"
         );
     }
 

@@ -5,3 +5,4 @@ graphify-out/
 # Design review screenshots (impeccable); the surface briefs beside them are kept.
 frontend/.impeccable/review/
 sentinella_personal_notes*.md
+backend/.env

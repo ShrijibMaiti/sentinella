@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO remediations (service_id, class)\n            VALUES ($1, $2)\n            ON CONFLICT (service_id) WHERE closed_at IS NULL\n            DO UPDATE SET class = EXCLUDED.class\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "remediations",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "eaaef01939bb44bc3f5db7585a444a5db5da0864252a030a9f81ec91ba8753e6"
+}
