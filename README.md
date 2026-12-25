@@ -14,8 +14,9 @@ pretend fix.
 ![PQC](https://img.shields.io/badge/PQC-X25519MLKEM768%20%C2%B7%20ML--DSA--65-2eb88a)
 
 > **Status: in development.** Discovery, both remediations, the lifecycle with rollback, and the
-> signed scope are built and tested. The operator console is built; the inventory store and the
-> ledger it reads from are not finished yet. See [Status](#status).
+> signed scope are built and tested. The operator console is built, and its commands reach agents
+> and are recorded on a signed ledger; the inventory store it reads from is not finished yet. See
+> [Status](#status).
 
 ---
 
@@ -77,7 +78,8 @@ flowchart LR
 
    Each step forward makes real connections, one modern and one classical, before it counts. If a
    step fails, the previous state is restored. You can go back to any earlier state directly until a
-   person marks the service `non_downgradable`. From then on, classical handshakes are refused.
+   person marks the service `non_downgradable`. From then on, classical handshakes are refused, and
+   going back first takes allowing classical clients again, which is a command of its own.
 
 4. **Stay in scope.** Agents act only on hosts and services listed in a **scope manifest** that
    carries valid **Ed25519 and ML-DSA-65** signatures over its exact bytes. The agent checks, in
@@ -100,7 +102,7 @@ flowchart LR
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
 | CBOM (CycloneDX) export, and the console reading the stored inventory | 🚧 In development |
 | Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself |
-| Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 In development; `/api/health` reports liveness only |
+| Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 Built: `/api/health` checks handshake success and latency against the SLO, with the services in breach for signed-in users. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` stops the agent and control plane from starting until the exporter gets its HTTP client feature |
 | Operator console | 🚧 Built; live handshakes, commands and the ledger are real, other views show the gateway's sample data until the inventory store lands. Commands act on remediations stored in Postgres, which nothing opens yet |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
 | Migration orchestrator (Temporal workflows that move each service through its lifecycle) | ✅ Built and tested: stage, promote, rollback and the non-downgradable setting each run as a workflow that gives the agent the command, then records its answer in Postgres, on the ledger and on the live stream. One command per remediation at a time, and one cut off by a restart is finished by the next control plane |
@@ -186,7 +188,8 @@ cargo run -p sentinella-control-plane --bin sentinella-remediate -- \
 ```
 
 Repeat with the next pair of states (`staged hybrid` and so on), or name an earlier state as `<to>` to
-go back. Add `--non-downgradable` to refuse classical handshakes from then on.
+go back. Add `--non-downgradable` to refuse classical handshakes from then on. This tool talks to the
+agent directly, so its commands are not recorded on the ledger; the console's are.
 
 ### 5. Frontend
 
@@ -216,7 +219,8 @@ cargo test -p sentinella-agent --test ebpf --no-run   # then: sudo <the path it 
 cd ../frontend && npm run lint && npm test && npm run build
 ```
 
-CI runs all of it on every pull request, in a privileged Ubuntu 26.04 container with OpenSSL 3.5. The
+The orchestrator's test starts a Temporal dev server, downloading the CLI (about 120 MB) on its first
+run. CI runs all of it on every pull request, in a privileged Ubuntu 26.04 container with OpenSSL 3.5. The
 proxy's tests create network namespaces, and the eBPF test needs root. Workflow actions are pinned by
 commit.
 
@@ -242,6 +246,9 @@ The eBPF probe only reads memory. It cannot change or block a connection.
   exchange and ML-DSA-65 certificates.
 - **Downgrades are explicit.** Only a failure caused by the service can trigger an automatic
   rollback, and never on a `non_downgradable` service.
+- **Every command is on the record.** Each command an agent answers goes on a signed, append-only
+  ledger with the operator who sent it, and the console checks each entry's proof and both
+  signatures itself.
 - **Lost protection is reported.** Each minute the agent re-checks every service in `staged` or
   later and reports any it can no longer protect. A service that hasn't been reported for three
   minutes also counts as a problem.
