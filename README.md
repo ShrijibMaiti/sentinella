@@ -14,8 +14,8 @@ pretend fix.
 ![PQC](https://img.shields.io/badge/PQC-X25519MLKEM768%20%C2%B7%20ML--DSA--65-2eb88a)
 
 > **Status: in development.** Discovery, both remediations, the lifecycle with rollback, and the
-> signed scope are built and tested. The operator console is built, and its commands reach agents
-> and are recorded on a signed ledger; the inventory store it reads from is not finished yet. See
+> signed scope are built and tested. The operator console reads the stored estate, and its
+> commands reach agents and are recorded on a signed ledger. CBOM export is not finished yet. See
 > [Status](#status).
 
 ---
@@ -98,12 +98,12 @@ flowchart LR
 | Control plane ↔ agent mTLS, post-quantum only | ✅ Built and tested |
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
 | Landing page | ✅ Built |
-| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read through a store interface that serves sample data until the inventory store implements it. Operators sign in with Argon2id passwords, and sessions survive a restart |
+| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read what the control plane stores in Postgres; findings come a page at a time, and coverage counts the hosts in scope seen in the last two hours. Operators sign in with Argon2id passwords, and sessions survive a restart |
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
-| CBOM (CycloneDX) export, and the console reading the stored inventory | 🚧 In development |
+| CBOM (CycloneDX) export | 🚧 In development |
 | Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself |
 | Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 Built: `/api/health` checks handshake success and latency against the SLO, with the services in breach for signed-in users. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` stops the agent and control plane from starting until the exporter gets its HTTP client feature |
-| Operator console | 🚧 Built; live handshakes, commands and the ledger are real, other views show the gateway's sample data until the inventory store lands. Commands act on remediations stored in Postgres, which nothing opens yet |
+| Operator console | ✅ Built: every view reads the real estate. Each stored finding opens a remediation of its service, or a plan item when no agent can fix it, and commands act on those |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
 | Migration orchestrator (Temporal workflows that move each service through its lifecycle) | ✅ Built and tested: stage, promote, rollback and the non-downgradable setting each run as a workflow that gives the agent the command, then records its answer in Postgres, on the ledger and on the live stream. One command per remediation at a time, and one cut off by a restart is finished by the next control plane |
 

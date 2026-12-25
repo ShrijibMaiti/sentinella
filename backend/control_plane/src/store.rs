@@ -253,6 +253,45 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        self.open_work(f.id, f.service_id, remediation_class).await
+    }
+
+    /// Gives a finding that needs fixing somewhere to be tracked: a remediation of its service, or
+    /// a plan item when no agent can fix it. A service has one open remediation; the interposer
+    /// wins over the proxy, as the testbed expects of nginx, but only before it is staged.
+    async fn open_work(
+        &self,
+        finding: Uuid,
+        service: Option<Uuid>,
+        class: Option<RemediationClass>,
+    ) -> Result<(), Error> {
+        match (class, service) {
+            (None, _) => {}
+            // shortcut: NOT EXISTS is not atomic, but one agent reports a finding at a time; add
+            // a unique index on plan_items(finding_id) if that changes.
+            (Some(RemediationClass::Plan), _) | (Some(_), None) => {
+                sqlx::query(
+                    "INSERT INTO plan_items (finding_id) SELECT $1 \
+                     WHERE NOT EXISTS (SELECT 1 FROM plan_items WHERE finding_id = $1)",
+                )
+                .bind(finding)
+                .execute(&self.pool)
+                .await?;
+            }
+            (Some(class), Some(service)) => {
+                sqlx::query(
+                    "INSERT INTO remediations (service_id, class) VALUES ($1, $2) \
+                     ON CONFLICT (service_id) WHERE closed_at IS NULL DO UPDATE \
+                     SET class = EXCLUDED.class, updated_at = now() \
+                     WHERE remediations.state = 'discovered' AND EXCLUDED.class = 'interposer' \
+                       AND remediations.class <> 'interposer'",
+                )
+                .bind(service)
+                .bind(class.as_str())
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -325,6 +364,8 @@ impl PgStore {
             )
             .execute(&self.pool)
             .await?;
+            self.open_work(finding.id, finding.service_id, remediation_class)
+                .await?;
             scored += 1;
         }
         Ok(scored)
@@ -740,5 +781,121 @@ mod tests {
             .await
             .unwrap();
         assert!(kept_row.in_scope);
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn findings_open_a_remediation_or_a_plan_item(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        setup(&pool, host_id).await;
+        let service = |port| Service {
+            id: service_id(host_id, port, Proto::Tcp),
+            host_id,
+            port,
+            proto: Proto::Tcp,
+            link_type: LinkType::Dynamic,
+            tls_library: Some("openssl".into()),
+            tls_library_version: Some("3.5.0".into()),
+            key_in_hardware: false,
+        };
+        let finding = |service: Option<Uuid>, primitive, usage| Finding {
+            id: Uuid::new_v4(),
+            host_id,
+            service_id: service,
+            primitive,
+            parameter: None,
+            usage,
+            location: "test".into(),
+            how_found: HowFound::ActiveProbe,
+            risk_level: None,
+            remediation_class: None,
+        };
+        let record = |f: Finding| store.record(Discovery::Finding(f));
+        let open = |service: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let query = "SELECT class, state FROM remediations WHERE service_id = $1";
+                let rows: Vec<(String, String)> = sqlx::query_as(query)
+                    .bind(service)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                rows
+            }
+        };
+        let (nginx, java) = (service(443), service(8443));
+        for s in [&nginx, &java] {
+            store.record(Discovery::Service(s.clone())).await.unwrap();
+        }
+
+        // Its certificate needs the proxy, its key exchange only the interposer, which wins.
+        record(finding(Some(nginx.id), Primitive::Rsa, Usage::Signature))
+            .await
+            .unwrap();
+        assert_eq!(
+            open(nginx.id).await,
+            [("proxy".into(), "discovered".into())]
+        );
+        record(finding(
+            Some(nginx.id),
+            Primitive::X25519,
+            Usage::KeyExchange,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            open(nginx.id).await,
+            [("interposer".into(), "discovered".into())]
+        );
+        record(finding(Some(nginx.id), Primitive::Rsa, Usage::Signature))
+            .await
+            .unwrap();
+        assert_eq!(
+            open(nginx.id).await,
+            [("interposer".into(), "discovered".into())]
+        );
+
+        // Once staged, a remediation keeps its class.
+        record(finding(Some(java.id), Primitive::Rsa, Usage::Signature))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE remediations SET state = 'staged' WHERE service_id = $1")
+            .bind(java.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        record(finding(
+            Some(java.id),
+            Primitive::X25519,
+            Usage::KeyExchange,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(open(java.id).await, [("proxy".into(), "staged".into())]);
+
+        // A key at rest has no agent to fix it: a plan item, once however often it is reported.
+        let at_rest = finding(None, Primitive::Rsa, Usage::Signature);
+        record(at_rest.clone()).await.unwrap();
+        record(at_rest.clone()).await.unwrap();
+        let plan: Vec<(Uuid,)> = sqlx::query_as("SELECT finding_id FROM plan_items")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(plan, [(at_rest.id,)]);
+
+        // Already post-quantum: nothing to do.
+        let modern = service(9443);
+        store
+            .record(Discovery::Service(modern.clone()))
+            .await
+            .unwrap();
+        record(finding(
+            Some(modern.id),
+            Primitive::X25519Mlkem768,
+            Usage::KeyExchange,
+        ))
+        .await
+        .unwrap();
+        assert!(open(modern.id).await.is_empty());
     }
 }
