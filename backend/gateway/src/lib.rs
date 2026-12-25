@@ -20,6 +20,7 @@ pub mod auth;
 pub mod errors;
 pub mod fixtures;
 pub mod ledger_store;
+pub mod monitor;
 pub mod sse;
 pub mod store;
 
@@ -30,6 +31,8 @@ use axum::{
     routing::{get, post},
     Extension, Router,
 };
+use sentinella_types::event::HandshakeEvent;
+use tokio::sync::broadcast;
 
 use crate::auth::credentials::CredentialStore;
 use crate::auth::refresh_store::RefreshTokenStore;
@@ -41,9 +44,6 @@ use crate::store::EstateStore;
 /// Wraps the configured Origin accepted on cookie-mutating auth routes.
 #[derive(Debug, Clone)]
 pub struct AllowedOrigin(pub String);
-
-use sentinella_types::event::HandshakeEvent;
-use tokio::sync::broadcast;
 
 /// Configuration required to build the gateway router.
 pub struct RouterConfig {
@@ -57,6 +57,7 @@ pub struct RouterConfig {
     pub estate_store: Arc<dyn EstateStore>,
     pub ledger_store: Arc<dyn LedgerStore>,
     pub ledger_public_key: Arc<String>,
+    pub handshake_monitor: Arc<monitor::HandshakeMonitor>,
 }
 
 /// Builds the gateway router with default empty ledger data.
@@ -82,10 +83,11 @@ pub fn router(
         estate_store,
         ledger_store: Arc::new(crate::ledger_store::EmptyLedgerStore),
         ledger_public_key: Arc::new(String::new()),
+        handshake_monitor: Arc::new(monitor::HandshakeMonitor::new()),
     })
 }
 
-/// Builds the gateway router with the supplied ledger implementation.
+/// Builds the gateway router with the supplied ledger and monitor configuration.
 pub fn router_with_ledger(config: RouterConfig) -> Router {
     let RouterConfig {
         handshakes,
@@ -98,7 +100,10 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         estate_store,
         ledger_store,
         ledger_public_key,
+        handshake_monitor,
     } = config;
+
+    handshake_monitor.start(handshakes.subscribe());
 
     Router::new()
         // Estate
@@ -166,7 +171,14 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         .layer(Extension(estate_store))
         .layer(Extension(ledger_store))
         .layer(Extension(ledger_public_key))
+        .layer(Extension(handshake_monitor))
 }
+
+/// Compatibility wrapper for callers using the monitor-oriented builder name.
+pub fn router_with_monitor(config: RouterConfig) -> Router {
+    router_with_ledger(config)
+}
+
 async fn fallback() -> impl axum::response::IntoResponse {
     errors::ApiError::not_found("no such route")
 }
@@ -178,6 +190,7 @@ async fn method_not_allowed() -> impl axum::response::IntoResponse {
         "method not allowed",
     )
 }
+
 #[cfg(test)]
 mod tests {
     use super::router;
@@ -441,6 +454,39 @@ mod tests {
                 );
             }
         }
+
+        // Validate the expanded health response contract.
+        let (status, body) = request(Method::GET, "/api/health", "").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        assert!(health["status"].is_string());
+        assert!(health["version"].is_string());
+        assert!(health["uptime_seconds"].is_number());
+        assert!(health["checked_at"].is_string());
+
+        assert_eq!(health["handshakes"]["window_seconds"], 300);
+        assert!(health["handshakes"]["total"].is_number());
+        assert!(health["handshakes"]["succeeded"].is_number());
+        assert!(health["handshakes"]["failed"]["client"].is_number());
+        assert!(health["handshakes"]["failed"]["service"].is_number());
+        assert!(health["handshakes"]["refused"].is_number());
+
+        // These metrics are nullable when there is insufficient traffic.
+        assert!(
+            health["handshakes"]["success_rate"].is_number()
+                || health["handshakes"]["success_rate"].is_null()
+        );
+        assert!(
+            health["handshakes"]["p95_ms"].is_number() || health["handshakes"]["p95_ms"].is_null()
+        );
+
+        assert!(health["handshakes"]["slo"]["success_rate"].is_number());
+        assert!(health["handshakes"]["slo"]["p95_ms"].is_number());
+
+        // Unauthenticated health requests must not expose service IDs.
+        assert!(health.get("breaches").is_none());
 
         let (status, body) = request(Method::GET, "/api/findings/not-a-uuid", "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -885,7 +931,7 @@ mod tests {
 
         let (token, _) = service.issue("test-user", &Role::Viewer).unwrap();
         let jti = service.verify(&token).unwrap().jti;
-        store.revoke(&jti);
+        store.revoke(&jti).await.unwrap();
 
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
 
@@ -952,5 +998,93 @@ mod tests {
             outcome.is_ok(),
             "stream did not close within 3 seconds of an already-expired token"
         );
+    }
+
+    async fn health_request_with_auth(
+        token: Option<&str>,
+        token_service: Arc<TokenService>,
+        revocation_store: Arc<dyn RevocationStore>,
+    ) -> (StatusCode, serde_json::Value) {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let mut builder = Request::builder().method(Method::GET).uri("/api/health");
+
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+
+        let response = router(
+            tx,
+            token_service,
+            revocation_store,
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap();
+
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn health_is_accessible_without_a_token() {
+        let (status, value) =
+            health_request_with_auth(None, test_token_service(), test_revocation_store()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["status"].is_string());
+        assert!(value.get("breaches").is_none());
+    }
+
+    #[tokio::test]
+    async fn health_is_accessible_with_an_invalid_token() {
+        let (status, value) = health_request_with_auth(
+            Some("invalid-token"),
+            test_token_service(),
+            test_revocation_store(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value.get("breaches").is_none());
+    }
+
+    #[tokio::test]
+    async fn valid_token_receives_breaches_field() {
+        use crate::auth::roles::Role;
+
+        let token_service = test_token_service();
+        let (token, _) = token_service.issue("health-test", &Role::Viewer).unwrap();
+
+        let (status, value) =
+            health_request_with_auth(Some(&token), token_service, test_revocation_store()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["breaches"].is_array());
+    }
+
+    #[tokio::test]
+    async fn revoked_token_does_not_receive_breaches_field() {
+        use crate::auth::roles::Role;
+
+        let token_service = test_token_service();
+        let (token, _) = token_service.issue("health-test", &Role::Viewer).unwrap();
+        let claims = token_service.verify(&token).unwrap();
+
+        let revocation_store = Arc::new(InMemoryRevocationStore::new());
+        revocation_store.revoke(&claims.jti).await.unwrap();
+
+        let (status, value) =
+            health_request_with_auth(Some(&token), token_service, revocation_store).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value.get("breaches").is_none());
     }
 }
