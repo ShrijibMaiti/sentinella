@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { useSyncExternalStore } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { api, getSession, onSessionChange } from '../api/client.js'
 import { verifyEntry } from '../lib/verifyInclusion.js'
 
@@ -33,8 +33,12 @@ export const useVerifiedEntry = (entry, key) =>
     staleTime: Infinity,
   })
 
-/** Every finding, a page at a time. `all` is the pages loaded so far, flattened. */
-export function useFindings() {
+/**
+ * Every finding, a page at a time. `all` is the pages loaded so far, flattened; `total` is how many
+ * there are. With `complete`, it loads every page and stays pending until it has, for views that
+ * count or group findings.
+ */
+export function useFindings({ complete = false } = {}) {
   const query = useInfiniteQuery({
     queryKey: ['/api/findings'],
     queryFn: ({ pageParam, signal }) =>
@@ -42,5 +46,17 @@ export function useFindings() {
     initialPageParam: null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
   })
-  return { ...query, all: query.data?.pages.flatMap((page) => page.items) }
+  const { hasNextPage, isFetchingNextPage, isError, fetchNextPage } = query
+  const more = complete && hasNextPage && !isError
+  // shortcut: loads every finding into the browser; have the gateway count and group them once an
+  // estate holds more than a few thousand.
+  useEffect(() => {
+    if (more && !isFetchingNextPage) fetchNextPage()
+  }, [more, isFetchingNextPage, fetchNextPage])
+  return {
+    ...query,
+    isPending: query.isPending || more,
+    all: query.data?.pages.flatMap((page) => page.items),
+    total: query.data?.pages[0]?.total,
+  }
 }

@@ -15,6 +15,8 @@ use crate::store::EstateStore;
 pub struct FindingsPage {
     items: Vec<Finding>,
     next_cursor: Option<String>,
+    /// All findings, not just this page's.
+    total: u64,
 }
 
 const PAGE: usize = 100;
@@ -25,7 +27,8 @@ pub struct FindingsQuery {
 }
 
 /// `GET /api/findings?cursor=` — `{items, next_cursor}`, a page at a time in id order. The cursor
-/// is the last id of the page before; `next_cursor` is `null` on the last page.
+/// is the last id of the page before; `next_cursor` is `null` on the last page, and `total` counts
+/// every finding.
 pub async fn get_findings(
     _claims: AuthClaims,
     Query(query): Query<FindingsQuery>,
@@ -40,7 +43,12 @@ pub async fn get_findings(
     let next_cursor = more
         .then(|| items.last().map(|f| f.id.to_string()))
         .flatten();
-    Ok(Json(FindingsPage { items, next_cursor }))
+    let total = store.finding_count().await?;
+    Ok(Json(FindingsPage {
+        items,
+        next_cursor,
+        total,
+    }))
 }
 
 /// `GET /api/findings/:id` — the `Finding` plus a risk rationale.
@@ -93,6 +101,7 @@ mod tests {
         let Json(first) = page(None).await.unwrap();
         assert_eq!(first.items.len(), crate::fixtures::findings().len());
         assert_eq!(first.next_cursor, None);
+        assert_eq!(first.total, crate::fixtures::findings().len() as u64);
         let last = first.items.last().unwrap().id.to_string();
         let Json(after) = page(Some(&last)).await.unwrap();
         assert!(after.items.is_empty());

@@ -29,7 +29,7 @@ const Figure = ({ children }) => <p className="font-mono text-2xl font-medium tr
 function StateStrip() {
   const coverage = useCoverage()
   const estate = useEstate()
-  const findings = useFindings()
+  const findings = useFindings({ complete: true })
   const graph = useGraph()
   const remediations = useRemediations()
   const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
@@ -55,7 +55,7 @@ function StateStrip() {
         <Loaded query={findings} rows={2}>
           {() => (
             <>
-              <Figure>{findings.all.length}</Figure>
+              <Figure>{findings.total}</Figure>
               <p className="flex flex-wrap gap-x-3 font-mono text-[11px] text-muted">
                 {[...RISKS, 'unscored'].map((r) => (
                   <span key={r}>
