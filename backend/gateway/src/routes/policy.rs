@@ -28,10 +28,10 @@ pub async fn get_policy(
     _claims: AuthClaims,
     Extension(store): Extension<Arc<dyn EstateStore>>,
 ) -> Result<Json<PolicyView>, (StatusCode, Json<ApiError>)> {
-    if !store.services().iter().any(|s| s.id == service) {
+    if !store.services().await?.iter().any(|s| s.id == service) {
         return Err(ApiError::not_found(format!("service {service}")));
     }
-    let policy = store.policy(service);
+    let policy = store.policy(service).await?;
     Ok(Json(PolicyView {
         service_id: service,
         non_downgradable: policy.as_ref().is_some_and(|p| p.non_downgradable),

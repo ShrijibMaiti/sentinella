@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use axum::{Extension, Json};
+use axum::{http::StatusCode, Extension, Json};
 use serde::Serialize;
 
 use crate::auth::token::AuthClaims;
+use crate::errors::ApiError;
 use crate::store::EstateStore;
 
 #[derive(Serialize)]
@@ -16,17 +17,17 @@ pub struct EstateGraph {
 pub async fn get_estate(
     _claims: AuthClaims,
     Extension(store): Extension<Arc<dyn EstateStore>>,
-) -> Json<Vec<crate::fixtures::EstateHost>> {
-    Json(store.estate())
+) -> Result<Json<Vec<crate::fixtures::EstateHost>>, (StatusCode, Json<ApiError>)> {
+    Ok(Json(store.estate().await?))
 }
 
 /// GET /api/estate/graph
 pub async fn get_estate_graph(
     _claims: AuthClaims,
     Extension(store): Extension<Arc<dyn EstateStore>>,
-) -> Json<EstateGraph> {
-    Json(EstateGraph {
-        nodes: store.services(),
-        edges: store.graph_edges(),
-    })
+) -> Result<Json<EstateGraph>, (StatusCode, Json<ApiError>)> {
+    Ok(Json(EstateGraph {
+        nodes: store.services().await?,
+        edges: store.graph_edges().await?,
+    }))
 }

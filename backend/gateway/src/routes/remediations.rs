@@ -22,11 +22,11 @@ pub struct RemediationsPage {
 pub async fn get_remediations(
     _claims: AuthClaims,
     Extension(store): Extension<Arc<dyn EstateStore>>,
-) -> Json<RemediationsPage> {
-    Json(RemediationsPage {
-        items: store.remediations(),
+) -> Result<Json<RemediationsPage>, (StatusCode, Json<ApiError>)> {
+    Ok(Json(RemediationsPage {
+        items: store.remediations().await?,
         next_cursor: None,
-    })
+    }))
 }
 
 type Answer = Result<Json<Remediation>, (StatusCode, Json<ApiError>)>;
