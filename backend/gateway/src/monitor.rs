@@ -148,9 +148,8 @@ impl HandshakeMonitor {
         }
     }
 
-    // Current coverage is limited to proxy-brokered handshakes.
-    // Interposed services do not emit these events yet, so their outcomes
-    // are not represented in this monitor's SLO calculations.
+    // Handshakes come from proxies and from the shims of interposed services. A shim reports no
+    // signature algorithm, and nothing from a server that lets SSL_read finish the handshake.
     pub fn start(self: &Arc<Self>, mut receiver: broadcast::Receiver<HandshakeEvent>) {
         let monitor = Arc::clone(self);
 

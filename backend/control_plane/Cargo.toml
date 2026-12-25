@@ -17,6 +17,10 @@ name = "sentinella-remediate"
 path = "src/bin/remediate.rs"
 
 [[bin]]
+name = "sentinella-operator"
+path = "src/bin/operator.rs"
+
+[[bin]]
 name = "sentinella-backfill"
 path = "src/bin/backfill.rs"
 
