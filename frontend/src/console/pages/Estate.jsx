@@ -6,7 +6,7 @@ import { CoverageBars } from '../charts.jsx'
 import { useCoverage, useEstate, useFindings, useGraph, useRemediations } from '../data.js'
 import { Chip, Empty, Loaded, Node, PageHead, StateChip } from '../ui.jsx'
 
-const GAP_REASON = { no_agent: 'no agent installed', stale_scan: 'last scan is stale' }
+const GAP_REASON = { never_seen: 'never seen by any method', stale_scan: 'nothing new for two hours' }
 const rank = (risk) => (risk ? RISKS.indexOf(risk) : RISKS.length)
 
 function DiscoveryTable({ rows }) {

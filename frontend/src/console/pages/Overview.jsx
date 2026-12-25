@@ -44,7 +44,7 @@ function StateStrip() {
             <>
               <Figure>{percent(c.coverage_pct / 100)}</Figure>
               <p className="font-mono text-[11px] text-muted">
-                {c.covered_assets} of {c.total_assets} hosts seen by at least one method
+                {c.covered_assets} of {c.total_assets} hosts in scope seen in the last two hours
                 {c.blind_spots.length > 0 && `, ${c.blind_spots.length} blind`}
               </p>
             </>

@@ -8,7 +8,7 @@ use gateway::auth::refresh_store::PgRefreshTokenStore;
 use gateway::auth::revocation::PgRevocationStore;
 use gateway::auth::service::TokenService;
 use gateway::monitor::HandshakeMonitor;
-use gateway::store::InMemoryEstateStore;
+use gateway::store::PgEstateStore;
 use gateway::AllowedOrigin;
 use sentinella_control_plane::orchestrator::remediator::TemporalRemediator;
 use sentinella_control_plane::orchestrator::workflow::{MigrationActivities, MigrationWorkflow};
@@ -161,7 +161,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    // shortcut: the estate is the gateway's fixtures until the inventory store implements EstateStore.
     let console = gateway::router_with_ledger(gateway::RouterConfig {
         handshakes,
         migration_events,
@@ -170,7 +169,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         refresh_token_store: Arc::new(PgRefreshTokenStore::new(pool.clone())),
         allowed_origin: AllowedOrigin(origin.clone()),
         credential_store: logins,
-        estate_store: Arc::new(InMemoryEstateStore::new()),
+        estate_store: Arc::new(PgEstateStore::new(pool.clone())),
         ledger_store: ledger,
         handshake_monitor: monitor,
         remediator: Arc::new(TemporalRemediator::new(temporal, store.clone())),
