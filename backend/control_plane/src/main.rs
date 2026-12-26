@@ -85,6 +85,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
     })?;
 
+    // The console pins this as VITE_LEDGER_KEY_SHA256, so it trusts no other key the gateway serves.
+    let ledger_fingerprint = hex::encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        ledger_key.public_key().as_bytes(),
+    ));
+
     let agent_listener = TcpListener::bind(agent_addr).await?;
     let console_listener = TcpListener::bind(console_addr).await?;
 
@@ -95,6 +101,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         scope_version = manifest.version,
         hosts = manifest.hosts.len(),
         expires_at = %manifest.expires_at,
+        ledger_key = %ledger_fingerprint,
         "control plane ready"
     );
 

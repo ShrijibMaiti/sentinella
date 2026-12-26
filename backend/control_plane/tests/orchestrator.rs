@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::ledger_store::LedgerStore;
@@ -19,6 +20,7 @@ use sentinella_proto::v1::{self, RemediationCmd, RemediationResult};
 use sentinella_types::event::MigrationEvent;
 use sentinella_types::remediation::State::{self, *};
 use sqlx::PgPool;
+use temporalio_client::Client;
 use temporalio_sdk::testing::{LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::sync::{broadcast, Notify};
@@ -36,6 +38,8 @@ struct Agent {
     answers: Mutex<VecDeque<Result<RemediationResult, Status>>>,
     /// Holds the next command until notified.
     hold: Mutex<Option<Arc<Notify>>>,
+    /// Closed once the agent has the command, as if the control plane lost its database.
+    close: Mutex<Option<PgPool>>,
 }
 
 #[async_trait]
@@ -48,6 +52,10 @@ impl Commander for Agent {
         assert_eq!(actor, "sneha");
         let hold = self.hold.lock().unwrap().take();
         self.heard.lock().unwrap().push(command.clone());
+        let close = self.close.lock().unwrap().take();
+        if let Some(pool) = close {
+            pool.close().await;
+        }
         if let Some(hold) = hold {
             hold.notified().await;
         }
@@ -90,11 +98,10 @@ fn entries(ledger: &LedgerService) -> Vec<MigrationEvent> {
     page.items.into_iter().map(|entry| entry.event).collect()
 }
 
-#[sqlx::test(migrations = "../migrations")]
-async fn commands_reach_the_agent_and_are_recorded(pool: PgPool) {
+async fn seed(pool: &PgPool) {
     sqlx::query("INSERT INTO hosts (id, fqdn, in_scope) VALUES ($1, 'agent.test', true)")
         .bind(HOST)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     sqlx::query(
@@ -102,30 +109,35 @@ async fn commands_reach_the_agent_and_are_recorded(pool: PgPool) {
     )
     .bind(SERVICE)
     .bind(HOST)
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     sqlx::query("INSERT INTO remediations (id, service_id, class) VALUES ($1, $2, 'proxy')")
         .bind(REMEDIATION)
         .bind(SERVICE)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
+}
 
-    let temporal = WorkflowEnvironment::start_local(LocalWorkflowEnvironmentOptions::default())
-        .await
-        .expect("a Temporal dev server");
-    let client = temporal.client().clone();
-    let agent = Arc::new(Agent::default());
+/// A control plane's worker, on `pool`: its ledger, and the stream the console would watch.
+async fn worker(
+    runtime: &Runtime,
+    client: &Client,
+    agent: Arc<Agent>,
+    pool: &PgPool,
+) -> (
+    Worker,
+    Arc<LedgerService>,
+    broadcast::Receiver<MigrationEvent>,
+) {
     let key = SigningKey::from_seed(&[7; SigningKey::SEED_LEN]).unwrap();
     let ledger = Arc::new(LedgerService::open(pool.clone(), key).await.unwrap());
-    let store = Arc::new(PgStore::new(pool.clone()));
-    let (events, mut stream) = broadcast::channel(16);
-    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let (events, stream) = broadcast::channel(16);
     let activities = MigrationActivities {
-        agents: agent.clone(),
+        agents: agent,
         ledger: ledger.clone(),
-        store: store.clone(),
+        store: Arc::new(PgStore::new(pool.clone())),
         events,
     };
     let options = WorkerOptions::new(TASK_QUEUE)
@@ -133,8 +145,22 @@ async fn commands_reach_the_agent_and_are_recorded(pool: PgPool) {
         .unwrap()
         .register_activities(activities)
         .build();
-    let mut worker = Worker::new(&runtime, client.clone(), options).unwrap();
+    let worker = Worker::new(runtime, client.clone(), options).unwrap();
+    (worker, ledger, stream)
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn commands_reach_the_agent_and_are_recorded(pool: PgPool) {
+    seed(&pool).await;
+    let temporal = WorkflowEnvironment::start_local(LocalWorkflowEnvironmentOptions::default())
+        .await
+        .expect("a Temporal dev server");
+    let client = temporal.client().clone();
+    let agent = Arc::new(Agent::default());
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let (mut worker, ledger, mut stream) = worker(&runtime, &client, agent.clone(), &pool).await;
     let stop = worker.shutdown_handle();
+    let store = Arc::new(PgStore::new(pool.clone()));
     let remediator = Arc::new(TemporalRemediator::new(client, store));
 
     let commands = async {
@@ -308,5 +334,88 @@ async fn commands_reach_the_agent_and_are_recorded(pool: PgPool) {
     }
     stop();
     working.await.unwrap();
+    temporal.shutdown().await.unwrap();
+}
+
+async fn ledger_entries(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM ledger_entries")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The control plane stops after the agent has answered and before the answer is recorded. The
+/// next control plane records it, once, without asking the agent again.
+#[sqlx::test(migrations = "../migrations")]
+async fn a_restarted_control_plane_finishes_the_command(pool: PgPool) {
+    seed(&pool).await;
+    let temporal = WorkflowEnvironment::start_local(LocalWorkflowEnvironmentOptions::default())
+        .await
+        .expect("a Temporal dev server");
+    let client = temporal.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let store = Arc::new(PgStore::new(pool.clone()));
+    let remediator = TemporalRemediator::new(client.clone(), store);
+    let staging = tokio::spawn(async move { remediator.stage(REMEDIATION, "sneha").await });
+
+    // The first control plane loses its database once the agent has the command.
+    let lost = PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let first = Arc::new(Agent::default());
+    *first.close.lock().unwrap() = Some(lost.clone());
+    let (mut worker_a, _, _) = worker(&runtime, &client, first.clone(), &lost).await;
+    let stop = worker_a.shutdown_handle();
+    let running = worker_a.run();
+    tokio::pin!(running);
+    let answered = async {
+        while first.heard.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Recording fails, and Temporal tries again.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    tokio::select! {
+        () = answered => {}
+        result = &mut running => panic!("the first worker stopped: {result:?}"),
+    }
+    stop();
+    running.await.unwrap();
+    assert_eq!(state(&pool).await, "discovered");
+    assert_eq!(ledger_entries(&pool).await, 0);
+
+    // The next control plane, on its own connections.
+    let second = Arc::new(Agent::default());
+    let (mut worker_b, ledger, mut stream) = worker(&runtime, &client, second.clone(), &pool).await;
+    let stop = worker_b.shutdown_handle();
+    let running = worker_b.run();
+    tokio::pin!(running);
+    let recorded = tokio::time::timeout(Duration::from_secs(60), stream.recv());
+    let event = tokio::select! {
+        event = recorded => event.expect("recorded within a minute").unwrap(),
+        result = &mut running => panic!("the second worker stopped: {result:?}"),
+    };
+    assert_eq!(
+        (event.from, event.to, event.success, event.actor.as_str()),
+        (Discovered, Staged, true, "sneha")
+    );
+    // The console's call, still waiting, hears the answer too.
+    let staged = tokio::select! {
+        staged = staging => staged.unwrap().unwrap(),
+        result = &mut running => panic!("the second worker stopped: {result:?}"),
+    };
+    assert_eq!(staged.state, Staged);
+    stop();
+    running.await.unwrap();
+
+    assert_eq!(first.heard(), [(Discovered, Staged, false)]);
+    assert!(second.heard().is_empty(), "the agent was asked again");
+    assert_eq!(state(&pool).await, "staged");
+    assert_eq!(ledger_entries(&pool).await, 1);
+    let entries: Vec<_> = entries(&ledger)
+        .into_iter()
+        .map(|e| (e.from, e.to))
+        .collect();
+    assert_eq!(entries, [(Discovered, Staged)]);
     temporal.shutdown().await.unwrap();
 }

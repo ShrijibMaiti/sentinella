@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import fixture from './ledger.fixture.json'
-import { verifyEntry, verifyInclusion, verifyTreeHead } from './verifyInclusion.js'
+import { keyFingerprint, verifyEntry, verifyInclusion, verifyTreeHead } from './verifyInclusion.js'
 
 // Written by the control plane's own LedgerService, with the test seed its tests use.
 const { entries, proofs, public_key: key } = fixture
@@ -40,5 +40,10 @@ describe('a ledger entry, checked in the browser', () => {
     expect((await verifyEntry(entries[0], proofs[1], key)).verified).toBe(false)
     expect((await verifyEntry({ ...entries[0], leaf: 'zz' }, proofs[0], key)).verified).toBe(false)
     expect((await verifyEntry(entries[0], { ...proofs[0], audit_path: null }, key)).verified).toBe(false)
+  })
+
+  test('the key fingerprint is SHA-256 over both halves, as the control plane logs it', async () => {
+    // Python's hashlib over the fixture's key, Ed25519 half first.
+    expect(await keyFingerprint(key)).toBe('7213a65149ebf0b48c7ded9d06e7469ea21a21fc166f5a222375e3d278c28d84')
   })
 })
