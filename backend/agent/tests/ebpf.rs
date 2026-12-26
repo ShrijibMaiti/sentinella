@@ -48,7 +48,7 @@ async fn sees_both_ends_of_a_handshake() {
     let snapshot = Snapshot::take(&Snapshot::default()).unwrap();
     assert_eq!(snapshot.servers[&port].link_type, LinkType::Dynamic);
     let mut probe = Probe::load().unwrap();
-    probe.watch(&snapshot.libraries);
+    probe.watch(&snapshot.libraries, &snapshot.modules);
 
     std::fs::write(dir.path().join("request"), "GET / HTTP/1.0\r\n\r\n").unwrap();
     for options in ["-tls1_3", "-tls1_2", "-tls1_2 -cipher AES128-GCM-SHA256"] {
@@ -87,4 +87,54 @@ async fn sees_both_ends_of_a_handshake() {
         ]
     });
     assert_eq!(seen, expected.into_iter().flatten().collect());
+}
+
+/// Also needs the testbed: its SoftHSM server keeps its key in the token. A second server, started
+/// in the same container, has the token's module loaded too but signs with a key from a file.
+#[tokio::test]
+#[ignore = "needs root and the testbed"]
+async fn tells_a_key_in_a_module_from_one_in_a_file() {
+    let container = |script: &str| {
+        let mut command = Command::new("docker");
+        command.args(["exec", "sentinella-testbed-softhsm-1", "sh", "-c", script]);
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        assert!(command.status().unwrap().success(), "{script}");
+    };
+    // Made without the token's configuration, which could put the key in the token.
+    container(
+        "unset OPENSSL_CONF; openssl req -x509 -newkey rsa:2048 -noenc -subj /CN=file \
+         -keyout /tmp/file.key -out /tmp/file.crt 2>/dev/null",
+    );
+    container(
+        "timeout 60 openssl s_server -accept 9443 -www -cert /tmp/file.crt -key /tmp/file.key \
+         >/dev/null 2>&1 &",
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let snapshot = Snapshot::take(&Snapshot::default()).unwrap();
+    assert!(snapshot.servers[&8447].key_in_hardware);
+    let mut probe = Probe::load().unwrap();
+    probe.watch(&snapshot.libraries, &snapshot.modules);
+    for port in [8443, 9443] {
+        container(&format!(
+            "openssl s_client -connect 127.0.0.1:{port} </dev/null >/dev/null 2>&1"
+        ));
+    }
+
+    let mut seen = std::collections::BTreeMap::new();
+    while seen.len() < 2 {
+        let events = tokio::time::timeout(Duration::from_secs(5), probe.events());
+        let events = events.await.unwrap_or_else(|_| panic!("only saw {seen:?}"));
+        for event in events.unwrap() {
+            let port = event.local.port();
+            match event.handshake {
+                Some(served) if served.is_server && [8443, 9443].contains(&port) => {
+                    assert!(served.key_used);
+                    seen.insert(port, served.key_in_module);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(seen, [(8443, true), (9443, false)].into());
 }

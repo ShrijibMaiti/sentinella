@@ -80,7 +80,10 @@ const NETWORK: &str = r#"
 
 fn run_in_a_namespace(setup: &str, test: &str) {
     let itself = std::env::current_exe().unwrap();
+    let engine = std::env::temp_dir().join(format!("sentinella-engine-{}", std::process::id()));
     let output = Command::new("unshare")
+        // Never the host's own container engine.
+        .env("DOCKER_HOST", format!("unix://{}", engine.display()))
         .args(["--user", "--map-root-user", "--net", "sh", "-c"])
         .arg(format!(
             "{setup}\n\"$0\" --ignored --exact {test} --nocapture"
@@ -539,31 +542,34 @@ async fn in_a_network() {
 
     // Other software flushes the rules. Renewed every minute, or with a new scope.
     sh("nft flush ruleset; ip rule del pref 2583; ip route flush table 2583");
-    let newer = verify(sign_hosts(&scope_key(), 2, vec![host]));
+    let newer = verify(sign_hosts(&scope_key(), 2, vec![host.clone()]));
     scopes.send_replace(Some(newer));
     let mut list = Command::new("nft");
     list.args(["list", "table", "inet", "sentinella_8443"]);
     until(|| list.output().unwrap().status.success()).await;
     assert_eq!(clients.seen_from("outside", "192.0.2.1").await, outside);
 
-    // With br_netfilter, the proxy cannot have what comes over a bridge. The service must not either.
+    // What comes over a bridge reaches the proxy too, also with br_netfilter.
     let result = o.order(&agent, Hybrid, Hybrid, true).await;
     assert!(result.success, "{result:?}");
-    let bridged = Path::new("/proc/sys/net/bridge/bridge-nf-call-iptables");
-    if bridged.exists() {
-        std::fs::write(bridged, "1").unwrap();
-        let connected = inside("neighbour", || {
-            let to = SocketAddr::from(([172, 31, 0, 1], PORT));
-            Ok(std::net::TcpStream::connect_timeout(&to, Duration::from_secs(1)).is_ok())
-        });
-        assert!(!connected, "reached the service past the proxy");
-        std::fs::write(bridged, "0").unwrap();
-    }
     let neighbour = sees(X25519MLKEM768, "172.31.0.3");
-    assert_eq!(
-        clients.seen_from("neighbour", "172.31.0.1").await,
-        neighbour
-    );
+    let mut version = 2;
+    for bridged in bridging() {
+        set_bridging(bridged, &scopes, &host, &mut version).await;
+        assert_eq!(
+            clients.seen_from("neighbour", "172.31.0.1").await,
+            neighbour,
+            "br_netfilter {bridged}"
+        );
+        assert_eq!(clients.seen_from("outside", "192.0.2.1").await, outside);
+    }
+    // No one reaches the proxy's own port from elsewhere.
+    let listen = proxy_port(PORT);
+    let direct = inside("outside", move || {
+        let to = SocketAddr::from(([192, 0, 2, 1], listen));
+        Ok(std::net::TcpStream::connect_timeout(&to, Duration::from_secs(1)).is_ok())
+    });
+    assert!(!direct, "reached the proxy on its own port");
 
     // A client that hangs up halfway, or wants what the service lacks, cannot pass for a broken
     // service.
@@ -610,12 +616,114 @@ async fn in_a_network() {
         Ok(listener)
     });
     let _service = legacy_service_on(TcpListener::from_std(listener).unwrap(), &identity);
-    assert_eq!(clients.seen_from("outside", "192.0.2.1").await, outside);
+    let _engine = container_engine(PORT, "172.31.0.2");
     // One on the same bridge would get the service's replies past the proxy.
     let bridge = sees(X25519MLKEM768, "172.31.0.1");
-    for host in ["172.31.0.1", "192.0.2.1"] {
-        assert_eq!(clients.seen_from("neighbour", host).await, bridge);
+    for bridged in bridging() {
+        set_bridging(bridged, &scopes, &host, &mut version).await;
+        assert_eq!(clients.seen_from("outside", "192.0.2.1").await, outside);
+        for host in ["172.31.0.1", "192.0.2.1"] {
+            let seen = clients.seen_from("neighbour", host).await;
+            assert_eq!(seen, bridge, "br_netfilter {bridged}, to {host}");
+        }
+        // Straight to the container, the host only sees it with br_netfilter.
+        let seen = clients.seen_from("neighbour", "172.31.0.2").await;
+        match bridged {
+            true => assert_eq!(seen, bridge),
+            false => assert_eq!(seen, sees(X25519, "172.31.0.3")),
+        }
     }
+}
+
+/// Answers as Docker would that `address` serves `port`, published on the same port.
+fn container_engine(port: u16, address: &str) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, Write};
+    let socket = std::env::var("DOCKER_HOST").unwrap();
+    let socket = socket.strip_prefix("unix://").unwrap().to_owned();
+    let _ = std::fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let body = format!(
+        r#"[{{"Ports":[{{"IP":"0.0.0.0","PrivatePort":{port},"PublicPort":{port},"Type":"tcp"}}],
+        "NetworkSettings":{{"Networks":{{"bridge":{{"IPAddress":"{address}"}}}}}}}}]"#
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let head = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n";
+            let _ = stream.write_all(format!("{head}{body}").as_bytes());
+        }
+    })
+}
+
+const BRIDGE_NETFILTER: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
+
+/// Without and, if the kernel has it, with br_netfilter.
+fn bridging() -> Vec<bool> {
+    match Path::new(BRIDGE_NETFILTER).exists() {
+        true => vec![false, true],
+        false => vec![false],
+    }
+}
+
+/// Turns br_netfilter on or off, and waits for the agent to renew its rules for that.
+async fn set_bridging(
+    on: bool,
+    scopes: &watch::Sender<Option<VerifiedScope>>,
+    host: &sentinella_types::scope::ScopeEntry,
+    version: &mut u64,
+) {
+    if Path::new(BRIDGE_NETFILTER).exists() {
+        std::fs::write(BRIDGE_NETFILTER, if on { "1" } else { "0" }).unwrap();
+    }
+    *version += 1;
+    scopes.send_replace(Some(verify(sign_hosts(
+        &scope_key(),
+        *version,
+        vec![host.clone()],
+    ))));
+    let mut list = Command::new("nft");
+    list.args(["list", "chain", "inet", "sentinella_8443", "keep"]);
+    until(|| {
+        let rules = list.output().unwrap().stdout;
+        String::from_utf8_lossy(&rules).contains("dnat ip to ip daddr") == on
+    })
+    .await;
+    // The rules for the container's own address need the engine, which answers by then.
+    if on {
+        let mut list = Command::new("nft");
+        list.args(["list", "chain", "inet", "sentinella_8443", "divert"]);
+        let wanted = Path::new(&std::env::var("DOCKER_HOST").unwrap()[7..]).exists();
+        until(|| {
+            String::from_utf8_lossy(&list.output().unwrap().stdout).contains("172.31.0.2") == wanted
+        })
+        .await;
+    }
+}
+
+/// The loopback port the proxy for `port` listens on, from its rules.
+fn proxy_port(port: u16) -> u16 {
+    let rules = Command::new("nft")
+        .args([
+            "list",
+            "chain",
+            "inet",
+            &format!("sentinella_{port}"),
+            "service",
+        ])
+        .output()
+        .unwrap();
+    let rules = String::from_utf8(rules.stdout).unwrap();
+    let (_, rest) = rules.split_once("tproxy ip to 127.0.0.1:").unwrap();
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 /// Connects until the control plane hears of it, which it only does once it watches.

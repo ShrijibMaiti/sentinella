@@ -44,6 +44,8 @@ pub struct ServiceHandshakeMetrics {
     pub sample_count: u64,
     pub enough_data: bool,
     pub last_at: Option<DateTime<Utc>>,
+    /// Handshakes that took place but were never reported.
+    pub lost: u64,
 }
 
 /// Handshakes in one ten-second interval, for the console's chart.
@@ -54,6 +56,8 @@ pub struct Interval {
     pub hybrid: u64,
     pub refused: u64,
     pub failed: u64,
+    /// Handshakes that took place but were never reported, so the counts above are short.
+    pub lost: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -73,7 +77,11 @@ pub struct HandshakeMetrics {
     pub services: BTreeMap<Uuid, ServiceHandshakeMetrics>,
     #[serde(skip)]
     pub series: Vec<Interval>,
+    /// Handshakes in the window that took place but were never reported.
+    pub lost: u64,
+    /// Whether every handshake in the window was counted: `lost` is 0.
     pub window_complete: bool,
+    /// Handshakes never reported since the gateway started.
     pub dropped_events: u64,
 }
 
@@ -132,6 +140,7 @@ struct Counts {
     failed: FailureCounts,
     latencies: Latencies,
     last_at: Option<DateTime<Utc>>,
+    lost: u64,
 }
 
 impl Counts {
@@ -166,6 +175,7 @@ impl Counts {
         self.failed.service += other.failed.service;
         self.latencies.merge(&other.latencies);
         self.last_at = self.last_at.max(other.last_at);
+        self.lost += other.lost;
     }
 
     fn metrics(&self) -> ServiceHandshakeMetrics {
@@ -185,6 +195,7 @@ impl Counts {
             sample_count,
             enough_data: sample_count >= MIN_SAMPLE_SIZE,
             last_at: self.last_at,
+            lost: self.lost,
         }
     }
 }
@@ -193,8 +204,9 @@ impl Counts {
 struct MonitorState {
     /// Per service, the intervals that saw a handshake, oldest first, by the start of each.
     services: HashMap<Uuid, VecDeque<(i64, Counts)>>,
+    /// Losses whose service the agent could not tell, in the same intervals.
+    unattributed: VecDeque<(i64, Counts)>,
     dropped_events: u64,
-    incomplete_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Default)]
@@ -208,6 +220,21 @@ fn step_start(at: DateTime<Utc>) -> i64 {
 
 fn first_step(now: DateTime<Utc>) -> i64 {
     step_start(now) - (STEPS - 1) * STEP_SECONDS
+}
+
+/// The counts of the interval that starts at `start`, made if there are none yet.
+fn interval(steps: &mut VecDeque<(i64, Counts)>, start: i64) -> &mut Counts {
+    // Handshakes nearly always arrive in order, so the interval is almost always the last.
+    let position = steps.iter().rposition(|(s, _)| *s <= start);
+    let i = match position {
+        Some(i) if steps[i].0 == start => i,
+        _ => {
+            let i = position.map_or(0, |i| i + 1);
+            steps.insert(i, (start, Counts::default()));
+            i
+        }
+    };
+    &mut steps[i].1
 }
 
 impl HandshakeMonitor {
@@ -225,44 +252,40 @@ impl HandshakeMonitor {
         let mut state = self.state.lock().expect("handshake monitor poisoned");
         Self::prune(&mut state, now);
         let steps = state.services.entry(event.service_id).or_default();
-        // Handshakes nearly always arrive in order, so the interval is almost always the last.
-        let position = steps.iter().rposition(|(s, _)| *s <= start);
-        match position {
-            Some(i) if steps[i].0 == start => steps[i].1.add(event),
-            _ => {
-                let mut counts = Counts::default();
-                counts.add(event);
-                steps.insert(position.map_or(0, |i| i + 1), (start, counts));
-            }
-        }
+        interval(steps, start).add(event);
     }
 
-    pub fn record_dropped(&self, count: u64) {
+    /// `count` handshakes that took place around `at` but were never reported: on `service`, or
+    /// on one that cannot be told.
+    pub fn record_lost(&self, service: Option<Uuid>, at: DateTime<Utc>, count: u64) {
         let now = Utc::now();
         let mut state = self.state.lock().expect("handshake monitor poisoned");
-
+        Self::prune(&mut state, now);
         state.dropped_events = state.dropped_events.saturating_add(count);
-
-        let until = now + chrono::Duration::seconds(WINDOW_SECONDS as i64);
-        state.incomplete_until = Some(
-            state
-                .incomplete_until
-                .map_or(until, |current| current.max(until)),
-        );
+        if at.timestamp() < first_step(now) {
+            return;
+        }
+        let start = step_start(at.min(now));
+        let steps = match service {
+            Some(id) => state.services.entry(id).or_default(),
+            None => &mut state.unattributed,
+        };
+        let counts = interval(steps, start);
+        counts.lost = counts.lost.saturating_add(count);
     }
 
     fn prune(state: &mut MonitorState, now: DateTime<Utc>) {
         let first = first_step(now);
-        state.services.retain(|_, steps| {
+        let prune = |steps: &mut VecDeque<(i64, Counts)>| {
             while steps.front().is_some_and(|(start, _)| *start < first) {
                 steps.pop_front();
             }
+        };
+        state.services.retain(|_, steps| {
+            prune(steps);
             !steps.is_empty()
         });
-
-        if state.incomplete_until.is_some_and(|until| now >= until) {
-            state.incomplete_until = None;
-        }
+        prune(&mut state.unattributed);
     }
 
     pub fn snapshot(&self) -> HandshakeMetrics {
@@ -281,11 +304,10 @@ impl HandshakeMonitor {
                 hybrid: 0,
                 refused: 0,
                 failed: 0,
+                lost: 0,
             })
             .collect();
-        let mut all = Counts::default();
-        let mut services = BTreeMap::new();
-        for (service_id, steps) in &state.services {
+        let mut add = |steps: &VecDeque<(i64, Counts)>| {
             let mut counts = Counts::default();
             for (start, step) in steps {
                 counts.merge(step);
@@ -297,8 +319,15 @@ impl HandshakeMonitor {
                     interval.hybrid += step.hybrid;
                     interval.refused += step.refused;
                     interval.failed += step.failed.client + step.failed.service;
+                    interval.lost += step.lost;
                 }
             }
+            counts
+        };
+        let mut all = add(&state.unattributed);
+        let mut services = BTreeMap::new();
+        for (service_id, steps) in &state.services {
+            let counts = add(steps);
             all.merge(&counts);
             services.insert(*service_id, counts.metrics());
         }
@@ -320,7 +349,8 @@ impl HandshakeMonitor {
             },
             services,
             series,
-            window_complete: state.incomplete_until.is_none(),
+            lost: aggregate.lost,
+            window_complete: aggregate.lost == 0,
             dropped_events: state.dropped_events,
         }
     }
@@ -335,7 +365,7 @@ impl HandshakeMonitor {
                 match receiver.recv().await {
                     Ok(event) => monitor.record(&event),
                     Err(broadcast::error::RecvError::Lagged(count)) => {
-                        monitor.record_dropped(count);
+                        monitor.record_lost(None, Utc::now(), count);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -577,27 +607,41 @@ mod tests {
     }
 
     #[test]
-    fn broadcast_lag_marks_window_incomplete() {
+    fn a_loss_marks_its_interval_and_its_service() {
         let monitor = HandshakeMonitor::new();
+        let now = Utc::now();
+        let (service, other) = (Uuid::new_v4(), Uuid::new_v4());
+        monitor.record(&event(service, now, true, 1_000, None));
+        monitor.record(&event(other, now, true, 1_000, None));
+        let earlier = now - ChronoDuration::seconds(60);
+        monitor.record_lost(Some(service), earlier, 5);
+        monitor.record_lost(None, now, 2);
 
-        monitor.record_dropped(4);
-
-        let metrics = monitor.snapshot();
-
+        let metrics = monitor.snapshot_at(now);
+        assert_eq!((metrics.lost, metrics.dropped_events), (7, 7));
         assert!(!metrics.window_complete);
-        assert_eq!(metrics.dropped_events, 4);
+        // Lost handshakes are not counted as handshakes, failed or otherwise.
+        assert_eq!((metrics.total, metrics.success_rate), (2, Some(100.0)));
+        assert_eq!(metrics.services[&service].lost, 5);
+        assert_eq!(metrics.services[&other].lost, 0);
+        let marked: Vec<_> = metrics.series.iter().filter(|i| i.lost > 0).collect();
+        assert_eq!(marked.len(), 2);
+        assert_eq!(marked[0].start.timestamp(), step_start(earlier));
+        assert_eq!((marked[0].lost, marked[1].lost), (5, 2));
     }
 
     #[test]
-    fn incomplete_window_recovers_after_five_minutes() {
+    fn the_window_is_complete_again_once_its_losses_have_passed() {
         let monitor = HandshakeMonitor::new();
         let now = Utc::now();
+        monitor.record_lost(Some(Uuid::new_v4()), now, 2);
+        // Too old to be in any window, but still lost since the gateway started.
+        monitor.record_lost(None, now - ChronoDuration::seconds(400), 1);
 
-        monitor.record_dropped(2);
-
-        let metrics = monitor.snapshot_at(now + ChronoDuration::seconds(301));
-
-        assert!(metrics.window_complete);
-        assert_eq!(metrics.dropped_events, 2);
+        assert_eq!(monitor.snapshot_at(now).lost, 2);
+        let later = monitor.snapshot_at(now + ChronoDuration::seconds(301));
+        assert!(later.window_complete);
+        assert_eq!((later.lost, later.dropped_events), (0, 3));
+        assert!(later.services.is_empty());
     }
 }

@@ -98,9 +98,9 @@ impl Handshake {
         }
     }
 
-    /// The key type follows from the length of the signature, which each one fixes.
-    // shortcut: brainpool and secp256k1 certificates pass for the NIST curve of their size.
-    // Read the key itself once one of those has to be told apart.
+    /// The key type follows from the length of the signature, which each one fixes. An ECDSA
+    /// signature is named for the NIST curve of its size, which `depmap` corrects from the
+    /// certificate the service presented to the active probe.
     fn signature(&self, tls13: bool) -> Option<(Crypto, String)> {
         let digest = digest(&self.digest);
         let named = |primitive, parameter: Option<&str>, name: &str| {
@@ -214,6 +214,8 @@ pub mod tests {
             digest: "SHA2-256".to_owned(),
             rsa_pss: false,
             signature_length: 256,
+            key_used: true,
+            key_in_module: false,
         }
     }
 

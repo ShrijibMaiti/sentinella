@@ -5,9 +5,20 @@ import { useEstate, useHealth, useLedger, useLedgerKey, useVerifiedEntry } from 
 import { useHandshakes, useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, QueryError, Skeleton, Well } from '../ui.jsx'
 
-const STREAM = { live: 'connected', connecting: 'connecting', reconnecting: 'reconnecting', paused: 'paused by you', 'signed-out': 'signed out' }
+const STREAM = {
+  live: 'connected',
+  connecting: 'connecting',
+  reconnecting: 'reconnecting',
+  paused: 'paused by you',
+  'signed-out': 'signed out',
+}
 
-const uptime = (s) => (s < 3600 ? `${Math.floor(s / 60)} min` : s < 86_400 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : `${Math.floor(s / 86_400)} days`)
+const uptime = (s) =>
+  s < 3600
+    ? `${Math.floor(s / 60)} min`
+    : s < 86_400
+      ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`
+      : `${Math.floor(s / 86_400)} days`
 
 function Term({ term, children }) {
   return (
@@ -25,6 +36,7 @@ function HealthPanel() {
   const s = useHandshakes()
   const names = Object.fromEntries(serviceRows(estate.data).map((r) => [r.id, r.name]))
   const byService = s.services
+  const anyLost = byService.some((row) => row.lost > 0)
 
   return (
     <Node icon={HeartPulse} title="Health" aside="handshakes over the last 5 minutes" bodyClassName="space-y-4 p-4">
@@ -51,7 +63,7 @@ function HealthPanel() {
         <Term term="Failed: client · service">
           {s.failures.client} · {s.failures.service}
         </Term>
-        <Term term="Counted">{s.complete ? 'every handshake' : `not all: ${s.dropped} lost since the gateway started`}</Term>
+        <Term term="Counted">{s.complete ? 'every handshake' : `not all: ${s.lost} lost in the last 5 min`}</Term>
       </dl>
       {byService.length ? (
         <div className="scroll-table">
@@ -59,29 +71,36 @@ function HealthPanel() {
             <caption className="sr-only">Handshakes per service over the last five minutes</caption>
             <thead className="text-left text-[11px] text-faint">
               <tr className="border-b border-line">
-                {['Service', 'Handshakes', 'Succeeded', 'Hybrid', 'p95', 'Last'].map((h) => (
-                  <th key={h} scope="col" className="px-3 py-2 font-normal">
-                    {h}
-                  </th>
-                ))}
+                {['Service', 'Handshakes', 'Succeeded', 'Hybrid', 'p95', 'Last', ...(anyLost ? ['Lost'] : [])].map(
+                  (h) => (
+                    <th key={h} scope="col" className="px-3 py-2 font-normal">
+                      {h}
+                    </th>
+                  ),
+                )}
               </tr>
             </thead>
             <tbody>
               {byService.map((row) => (
                 <tr key={row.id} className="border-b border-line last:border-0">
-                  <th scope="row" className="px-3 py-2 text-left font-normal text-ink">{names[row.id] ?? row.id}</th>
+                  <th scope="row" className="px-3 py-2 text-left font-normal text-ink">
+                    {names[row.id] ?? row.id}
+                  </th>
                   <td className="px-3 py-2 text-ink tabular-nums">{row.total}</td>
                   <td className="px-3 py-2 text-ink tabular-nums">{percent(row.successRate)}</td>
                   <td className="px-3 py-2 text-ink tabular-nums">{percent(row.hybridShare)}</td>
                   <td className="px-3 py-2 text-ink tabular-nums">{latency(row.p95)}</td>
                   <td className="px-3 py-2 text-muted">{ago(row.last)}</td>
+                  {anyLost && <td className="px-3 py-2 text-ink tabular-nums">{row.lost}</td>}
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       ) : (
-        <Empty title="No handshakes in the last five minutes">Per-service health fills in as agents report handshakes on the services they watch.</Empty>
+        <Empty title="No handshakes in the last five minutes">
+          Per-service health fills in as agents report handshakes on the services they watch.
+        </Empty>
       )}
     </Node>
   )
@@ -110,7 +129,10 @@ function LedgerEntry({ entry, publicKey }) {
         ) : !publicKey || check.isPending ? (
           <span className="text-faint">checking…</span>
         ) : verified ? (
-          <span className="flex items-center gap-1 text-ink" title="Its proof leads to the tree head, and both the Ed25519 and the ML-DSA-65 signature on that hold">
+          <span
+            className="flex items-center gap-1 text-ink"
+            title="Its proof leads to the tree head, and both the Ed25519 and the ML-DSA-65 signature on that hold"
+          >
             <BadgeCheck aria-hidden="true" className="size-3.5" />
             verified
           </span>
@@ -144,8 +166,8 @@ function KeyNote({ publicKey }) {
   if (publicKey.pinned) return null
   return (
     <p className="text-xs leading-relaxed text-muted">
-      Signed by <span className="font-mono break-all text-ink">{grouped(publicKey.fingerprint)}</span>. Compare it with the{' '}
-      <span className="font-mono">ledger_key</span> the control plane logs at startup, or build the console with{' '}
+      Signed by <span className="font-mono break-all text-ink">{grouped(publicKey.fingerprint)}</span>. Compare it with
+      the <span className="font-mono">ledger_key</span> the control plane logs at startup, or build the console with{' '}
       <span className="font-mono">VITE_LEDGER_KEY_SHA256</span> set to it so no other key is trusted.
     </p>
   )
@@ -158,14 +180,20 @@ function LedgerTimeline() {
     return (
       <Node icon={BookLock} title="Ledger" aside="in development" bodyClassName="space-y-2 p-4">
         <p className="max-w-[44rem] text-sm leading-relaxed text-muted">
-          Every stage, promotion and rollback will be recorded here as a signed, append-only entry you can check against the signed tree head.
-          The gateway does not serve entries yet: <span className="text-ink">{ledger.error.message}</span>.
+          Every stage, promotion and rollback will be recorded here as a signed, append-only entry you can check against
+          the signed tree head. The gateway does not serve entries yet:{' '}
+          <span className="text-ink">{ledger.error.message}</span>.
         </p>
       </Node>
     )
   }
   return (
-    <Node icon={BookLock} title="Ledger" aside={key.data && (key.data.pinned ? 'key pinned' : 'key not pinned')} bodyClassName="space-y-3 p-3">
+    <Node
+      icon={BookLock}
+      title="Ledger"
+      aside={key.data && (key.data.pinned ? 'key pinned' : 'key not pinned')}
+      bodyClassName="space-y-3 p-3"
+    >
       {key.data && <KeyNote publicKey={key.data} />}
       <Loaded query={ledger} rows={4}>
         {(page) =>
@@ -178,7 +206,9 @@ function LedgerTimeline() {
               ))}
             </ol>
           ) : (
-            <Empty title="No entries yet">Every command an agent answers is recorded here and signed, and this page checks each entry itself.</Empty>
+            <Empty title="No entries yet">
+              Every command an agent answers is recorded here and signed, and this page checks each entry itself.
+            </Empty>
           )
         }
       </Loaded>

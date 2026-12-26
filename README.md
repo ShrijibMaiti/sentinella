@@ -278,10 +278,13 @@ The eBPF probe only reads memory. It cannot change or block a connection.
   stay and refuse every client until the agent is back, rather than let classical clients through.
   The rules live in the kernel, so after the host restarts they are gone until the agent starts:
   run the agent at boot, before the services it protects take traffic.
-- **The proxy covers connections to the host's port.** A client that reaches the service another
-  way, such as a container on the same Docker network, gets the service's own TLS. The Estate shows
-  the weakest crypto any current client gets, and a service that refuses classical clients is
-  flagged when one still gets through.
+- **The proxy covers the host's port, and containers next to the service.** With br_netfilter, which
+  Docker turns on, a container on the same Docker network as the service's own container goes
+  through the proxy too. Containers reach it by address translation, so the host firewall must let
+  them reach the proxy's port, and if the agent stops, that lapses after three minutes unless the
+  service refuses classical clients. Without br_netfilter, such a container gets the service's own
+  TLS. The Estate shows the weakest crypto any current client gets, and a service that refuses
+  classical clients is flagged when one still gets through.
 - **Public routes are limited.** Each address may try to sign in 20 times in 15 minutes, each
   account 10 times from anywhere, and each address may send 3 scan requests an hour, 100 a day in
   all. Behind a reverse proxy on the same host, the address is the one it appends to

@@ -102,8 +102,11 @@ async fn agent_fetches_stores_and_enforces_the_scope() {
     let mut store = open(dir.path());
     assert!(store.current().is_none());
 
-    assert!(heartbeat(&mut client, &mut store).await.unwrap());
-    assert!(!heartbeat(&mut client, &mut store).await.unwrap());
+    let assigned = watch::Sender::default();
+    assert!(heartbeat(&mut client, &mut store, &assigned).await.unwrap());
+    assert!(!heartbeat(&mut client, &mut store, &assigned).await.unwrap());
+    // The only agent in scope probes its own host, and the others, which run none.
+    assert!(assigned.borrow().as_ref().unwrap().contains(&HOST));
 
     // As after a restart.
     let store = open(dir.path());
@@ -125,7 +128,11 @@ async fn control_plane_refuses_certificates_from_another_ca() {
     let stranger = Ca::new().issue("agent.test");
     let mut client = connect(endpoint(addr), ca.certificate(), stranger).unwrap();
     let mut store = open(dir.path());
-    assert!(heartbeat(&mut client, &mut store).await.is_err());
+    assert!(
+        heartbeat(&mut client, &mut store, &watch::Sender::default())
+            .await
+            .is_err()
+    );
     assert!(store.current().is_none());
 }
 
@@ -176,7 +183,13 @@ async fn agent_discovers_and_reports_once_it_has_a_scope() {
     let client = connect(endpoint(addr), ca.certificate(), identity).unwrap();
 
     let (scopes, receiver) = watch::channel(None);
-    let agent = tokio::spawn(discovery::run(receiver, certificate, client));
+    let agent = tokio::spawn(discovery::run(
+        receiver,
+        certificate,
+        client,
+        Default::default(),
+        watch::channel(None).1,
+    ));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(store.0.lock().unwrap().is_empty());
 

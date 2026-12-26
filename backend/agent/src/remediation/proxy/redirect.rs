@@ -4,8 +4,18 @@
 //! connections stay with the service. `tproxy` only takes a connection while the proxy is
 //! listening, so if the agent dies, clients reach the service directly again, unless the rules
 //! are strict.
+//!
+//! With br_netfilter, the kernel forgets the tproxy of a packet that came in over a bridge, as one
+//! from a container does. Those are sent to the proxy by address translation instead, which the
+//! proxy undoes, and so are those for a container that serves the port, from its neighbours on the
+//! same bridge. The host firewall sees them arrive on the proxy's port, not the service's. Unlike
+//! tproxy, translation refuses them while the proxy is down, so unless the rules are strict it
+//! lapses a few minutes after the agent stopped renewing them.
 
+use std::fmt::Write;
+use std::fs;
 use std::io;
+use std::net::SocketAddr;
 
 use tracing::debug;
 
@@ -21,12 +31,46 @@ pub const ANSWER_MARK: u32 = 0x0a1a;
 const REPLY_MARK: u32 = 0x0a19;
 /// Routing table, and priority of the rule that leads to it.
 const REPLY_TABLE: &str = "2583";
+/// Three times as long as the agent takes to renew the rules.
+const TRANSLATION_LAPSES: &str = "3m";
 
-/// Sends connections for `port` on any address of this host to loopback port `proxy`.
-/// Replaces earlier rules for the port in one step. `strict` refuses connections the proxy does
-/// not take, rather than letting them reach the service.
-pub fn install(port: u16, proxy: u16, strict: bool) -> io::Result<()> {
+/// Sends connections for `port` on any address of this host to port `proxy`, and those for
+/// `inside`, the containers serving it, that come over a bridge. Replaces earlier rules for the
+/// port in one step. `strict` refuses connections the proxy does not take, rather than letting
+/// them reach the service.
+pub fn install(port: u16, proxy: u16, strict: bool, inside: &[SocketAddr]) -> io::Result<()> {
     keep_replies()?;
+    let (mut contained, mut translate) = (String::new(), String::new());
+    let alive = match strict {
+        true => "",
+        false => "meta mark @alive ",
+    };
+    for (sysctl, family, ip) in [
+        ("bridge-nf-call-iptables", "ipv4", "ip"),
+        ("bridge-nf-call-ip6tables", "ipv6", "ip6"),
+    ] {
+        let path = format!("/proc/sys/net/bridge/{sysctl}");
+        if !fs::read_to_string(path).is_ok_and(|value| value.trim() == "1") {
+            continue;
+        }
+        let inside = inside.iter().filter(|a| a.is_ipv4() == (family == "ipv4"));
+        let inside: Vec<String> = inside
+            .map(|a| format!("{} . {}", a.ip(), a.port()))
+            .collect();
+        if !inside.is_empty() {
+            let inside = format!("{ip} daddr . tcp dport {{ {} }}", inside.join(", "));
+            let bridged = format!("meta iifkind \"bridge\" {inside}");
+            writeln!(contained, "{bridged} meta mark set {DIVERTED_MARK} accept").unwrap();
+            let redirect = format!("{alive}redirect to :{proxy}");
+            writeln!(translate, "meta mark {DIVERTED_MARK} {bridged} {redirect}").unwrap();
+        }
+        writeln!(
+            translate,
+            "meta mark {DIVERTED_MARK} meta iifkind \"bridge\" meta nfproto {family} \
+                meta l4proto tcp {alive}dnat {ip} to {ip} daddr : {proxy}"
+        )
+        .unwrap();
+    }
     let refuse = match strict {
         true => "tcp flags & (fin | syn | rst | ack) == syn reject with tcp reset",
         false => "",
@@ -49,9 +93,14 @@ pub fn install(port: u16, proxy: u16, strict: bool) -> io::Result<()> {
         "table inet sentinella_{port}
         delete table inet sentinella_{port}
         table inet sentinella_{port} {{
+            set alive {{
+                type mark; flags timeout;
+                elements = {{ {DIVERTED_MARK} timeout {TRANSLATION_LAPSES} }}
+            }}
             chain divert {{
                 type filter hook prerouting priority mangle; policy accept;
                 meta mark {BYPASS_MARK} accept
+                {contained}
                 tcp dport {port} fib daddr type local goto service
             }}
             chain service {{
@@ -63,7 +112,12 @@ pub fn install(port: u16, proxy: u16, strict: bool) -> io::Result<()> {
             }}
             chain keep {{
                 type nat hook prerouting priority dstnat - 10; policy accept;
+                {translate}
                 meta mark {DIVERTED_MARK} goto unchanged
+            }}
+            chain guard {{
+                type filter hook input priority filter; policy accept;
+                tcp dport {proxy} iif != lo ct status & dnat == 0 drop
             }}
             chain keep_local {{
                 type nat hook output priority dstnat - 10; policy accept;

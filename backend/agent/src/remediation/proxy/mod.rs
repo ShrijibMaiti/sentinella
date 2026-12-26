@@ -113,10 +113,12 @@ impl Proxy {
         brokered: broadcast::Sender<Brokered>,
     ) -> Result<Self, Error> {
         let certificates = load(certificate_directory.clone()).await?;
-        let v4 = bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        // On every address, for connections translated to it. The firewall rules turn away any
+        // that come straight from elsewhere.
+        let v4 = bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
         let listen = v4.local_addr()?.port();
         let mut listeners = vec![v4];
-        match bind((Ipv6Addr::LOCALHOST, listen).into()) {
+        match bind((Ipv6Addr::UNSPECIFIED, listen).into()) {
             Ok(v6) => listeners.push(v6),
             Err(error) => debug!(%error, "no IPv6 on this host"),
         }
@@ -190,6 +192,17 @@ fn inner(keys: &Keys, certificates: &Certificates) -> Result<ClientConfig, rustl
     terminator::only(keys.union(&certificates.keys()).cloned().collect(), None)
 }
 
+/// Where a connection translated to the proxy was going. A diverted one keeps that as its own
+/// address, and others have none.
+fn original_destination(stream: &TcpStream) -> Option<SocketAddr> {
+    let socket = SockRef::from(stream);
+    let original = match stream.local_addr().ok()? {
+        SocketAddr::V4(_) => socket.original_dst_v4(),
+        SocketAddr::V6(_) => socket.original_dst_v6(),
+    };
+    original.ok()?.as_socket()
+}
+
 /// Transparent, so that it can take connections meant for other addresses. Needs CAP_NET_ADMIN.
 fn bind(address: SocketAddr) -> io::Result<TcpListener> {
     let domain = Domain::for_address(address);
@@ -258,10 +271,16 @@ async fn broker(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
 
     // The service sees the client's own address, so that it neither takes a stranger for a local
     // program nor logs the wrong one. Only this host's programs can come undiverted.
-    let (to, from) = match client.local_addr() {
-        Ok(wanted) if wanted.port() == port => (wanted, Some(peer)),
-        _ => (shared.service, None),
+    let wanted = client
+        .local_addr()
+        .ok()
+        .filter(|wanted| wanted.port() == port);
+    let wanted = wanted.or_else(|| original_destination(&client).filter(|w| w.port() == port));
+    let (to, from) = match wanted {
+        Some(wanted) => (wanted, Some(peer)),
+        None => (shared.service, None),
     };
+    let _port = from.map(terminator::ClientPort::hold);
 
     if let Err(error) = client.set_nodelay(true).and_then(|()| keep_alive(&client)) {
         debug!(port, %peer, %error, "client is gone already");

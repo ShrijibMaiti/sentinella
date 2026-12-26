@@ -17,9 +17,13 @@ const niceMax = (n) => {
   return Math.ceil(n / step) * step
 }
 
-/** Handshakes per 10 seconds over the last five minutes, stacked by outcome. */
+// Handshakes that took place but never reached the gateway. Not stacked: they have no outcome.
+const LOST = 'bg-[repeating-linear-gradient(135deg,var(--color-ink)_0_2px,transparent_2px_4px)]'
+
+/** Handshakes per 10 seconds over the last five minutes, stacked by outcome, and any lost. */
 export function HandshakeChart({ series: buckets }) {
   const totals = Object.fromEntries(STACK.map(([key]) => [key, buckets.reduce((n, b) => n + b[key], 0)]))
+  const lost = buckets.reduce((n, b) => n + (b.lost ?? 0), 0)
   const max = niceMax(Math.max(0, ...buckets.map((b) => STACK.reduce((n, [key]) => n + b[key], 0))))
   const [hover, setHover] = useState(null)
   const shown = hover == null ? null : buckets[hover]
@@ -37,6 +41,13 @@ export function HandshakeChart({ series: buckets }) {
             <span className="text-faint tabular-nums">{totals[key]}</span>
           </li>
         ))}
+        {lost > 0 && (
+          <li className="flex items-center gap-1.5">
+            <span aria-hidden="true" className={`h-2 w-3 rounded-sm ${LOST}`} />
+            lost, not counted
+            <span className="text-faint tabular-nums">{lost}</span>
+          </li>
+        )}
       </ul>
 
       <div className="relative grid grid-cols-[2rem_1fr] gap-x-2" aria-hidden="true">
@@ -70,7 +81,11 @@ export function HandshakeChart({ series: buckets }) {
           {shown && (
             <div
               className="pointer-events-none absolute top-2 z-10 w-44 rounded-md border border-line bg-raised p-2 font-mono text-[11px] text-ink"
-              style={hover < buckets.length / 2 ? { left: `${((hover + 1) / buckets.length) * 100}%` } : { right: `${((buckets.length - hover) / buckets.length) * 100}%` }}
+              style={
+                hover < buckets.length / 2
+                  ? { left: `${((hover + 1) / buckets.length) * 100}%` }
+                  : { right: `${((buckets.length - hover) / buckets.length) * 100}%` }
+              }
             >
               <p className="mb-1.5 text-faint">
                 {clock(shown.start)}–{clock(shown.start + 10_000)}
@@ -82,10 +97,26 @@ export function HandshakeChart({ series: buckets }) {
                   <span className="text-muted">{word}</span>
                 </p>
               ))}
+              {shown.lost > 0 && (
+                <p className="mt-1 flex items-center gap-1.5">
+                  <span className={`h-1.5 w-2.5 ${LOST}`} />
+                  <span className="tabular-nums">{shown.lost}</span>
+                  <span className="text-muted">lost, not counted</span>
+                </p>
+              )}
             </div>
           )}
         </div>
         <div />
+        {lost > 0 && (
+          // Under each interval that lost handshakes: its counts above are short.
+          <div className="mt-1 flex h-1.5 gap-0.5">
+            {buckets.map((bucket) => (
+              <div key={bucket.start} className={`flex-1 rounded-sm ${bucket.lost ? LOST : ''}`} />
+            ))}
+          </div>
+        )}
+        {lost > 0 && <div />}
         <div className="mt-1.5 flex justify-between font-mono text-[11px] text-faint">
           <span>5 min ago</span>
           <span>now</span>
@@ -99,21 +130,33 @@ export function HandshakeChart({ series: buckets }) {
             <caption className="sr-only">Handshakes per 10 seconds, newest first</caption>
             <thead className="sticky top-0 bg-panel text-faint">
               <tr>
-                <th scope="col" className="px-2 py-1 text-left font-normal">From</th>
+                <th scope="col" className="px-2 py-1 text-left font-normal">
+                  From
+                </th>
                 {STACK.map(([key, word]) => (
                   <th key={key} scope="col" className="px-2 py-1 text-right font-normal">
                     {word}
                   </th>
                 ))}
+                {lost > 0 && (
+                  <th scope="col" className="px-2 py-1 text-right font-normal">
+                    lost
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
               {[...buckets].reverse().map((bucket) => (
                 <tr key={bucket.start} className="border-t border-line">
-                  <th scope="row" className="px-2 py-1 text-left font-normal text-muted">{clock(bucket.start)}</th>
+                  <th scope="row" className="px-2 py-1 text-left font-normal text-muted">
+                    {clock(bucket.start)}
+                  </th>
                   {STACK.map(([key]) => (
-                    <td key={key} className="px-2 py-1 text-right text-ink">{bucket[key]}</td>
+                    <td key={key} className="px-2 py-1 text-right text-ink">
+                      {bucket[key]}
+                    </td>
                   ))}
+                  {lost > 0 && <td className="px-2 py-1 text-right text-ink">{bucket.lost}</td>}
                 </tr>
               ))}
             </tbody>
@@ -136,7 +179,10 @@ export function ShareBar({ share }) {
   return (
     <div className="space-y-2">
       <div aria-hidden="true" className="flex h-2 gap-[2px] overflow-hidden rounded-sm bg-well">
-        {total > 0 && SHARE.map(([key, , fill]) => (share[key] ? <div key={key} className={fill} style={{ flexGrow: share[key] }} /> : null))}
+        {total > 0 &&
+          SHARE.map(([key, , fill]) =>
+            share[key] ? <div key={key} className={fill} style={{ flexGrow: share[key] }} /> : null,
+          )}
       </div>
       <ul className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-ink">
         {SHARE.map(([key, word, fill]) => (
@@ -162,7 +208,9 @@ export function CoverageBars({ coverage }) {
       <tbody>
         {methods.map(({ method, covered_assets }) => (
           <tr key={method}>
-            <th scope="row" className="w-28 py-1.5 pr-3 text-left font-normal text-muted">{METHOD_LABEL[method]}</th>
+            <th scope="row" className="w-28 py-1.5 pr-3 text-left font-normal text-muted">
+              {METHOD_LABEL[method]}
+            </th>
             <td className="py-1.5">
               <div aria-hidden="true" className="h-2 rounded-sm bg-well">
                 <div

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aya::maps::{MapData, RingBuf};
 use aya::programs::uprobe::{UProbeLinkId, UProbeScope};
@@ -46,6 +46,12 @@ const CRYPTO_3: &[(&str, &str)] = &[
     ("sign_return", "EVP_DigestSign"),
     ("verify_init", "EVP_DigestVerifyInit_ex"),
     ("verify", "EVP_DigestVerify"),
+    ("decrypt", "EVP_PKEY_decrypt"),
+];
+/// In PKCS#11 modules: the functions that start using a private key.
+const CRYPTOKI: &[(&str, &str)] = &[
+    ("cryptoki_use", "C_SignInit"),
+    ("cryptoki_use", "C_DecryptInit"),
 ];
 const KERNEL: &[&str] = &["tcp_sendmsg", "tcp_connect"];
 
@@ -75,6 +81,9 @@ struct RawEvent {
     group: [u8; 32],
     digest: [u8; 16],
     finished: u32,
+    key_used: u8,
+    key_in_module: u8,
+    padding: [u8; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +110,10 @@ pub struct Handshake {
     pub rsa_pss: bool,
     /// 0 if nothing was signed, as in a resumed session.
     pub signature_length: usize,
+    /// Whether the server used its private key, which a resumed session does not.
+    pub key_used: bool,
+    /// Whether a PKCS#11 module used it, so the key is held there.
+    pub key_in_module: bool,
 }
 
 impl RawEvent {
@@ -123,6 +136,8 @@ impl RawEvent {
             digest: text(&self.digest),
             rsa_pss: self.rsa_pss == 1,
             signature_length: self.signature_length as usize,
+            key_used: self.key_used == 1,
+            key_in_module: self.key_in_module == 1,
         });
         (self.has_address == 1).then(|| Event {
             pid: self.pid,
@@ -153,7 +168,7 @@ impl Probe {
         let mut ebpf = EbpfLoader::new()
             .override_global("agent_pid_ns", &pid_namespace, true)
             .load(OBJECT)?;
-        let programs = [SSL, CRYPTO, CRYPTO_3].concat();
+        let programs = [SSL, CRYPTO, CRYPTO_3, CRYPTOKI].concat();
         let programs: BTreeSet<&str> = programs.iter().map(|(program, _)| *program).collect();
         for program in programs {
             uprobe(&mut ebpf, program)?.load()?;
@@ -175,12 +190,17 @@ impl Probe {
         })
     }
 
-    /// Watches every process using these libraries, including ones started later, and lets go of
-    /// libraries no longer in the list, which would otherwise keep removed containers on disk.
-    pub fn watch(&mut self, libraries: &HashMap<LibraryId, OpenSsl>) {
+    /// Watches every process using these libraries and PKCS#11 modules, including ones started
+    /// later, and lets go of those no longer listed, which would otherwise keep removed containers
+    /// on disk.
+    pub fn watch(
+        &mut self,
+        libraries: &HashMap<LibraryId, OpenSsl>,
+        modules: &HashMap<LibraryId, PathBuf>,
+    ) {
         let attached = std::mem::take(&mut self.attached);
         for (id, links) in attached {
-            if libraries.contains_key(&id) {
+            if libraries.contains_key(&id) || modules.contains_key(&id) {
                 self.attached.insert(id, links);
             } else {
                 self.detach(links);
@@ -202,6 +222,23 @@ impl Probe {
                     self.detach(links);
                 }
             }
+        }
+        for (id, module) in modules {
+            if self.attached.contains_key(id) {
+                continue;
+            }
+            let mut links = vec![];
+            for (program, symbol) in CRYPTOKI {
+                match self.attach_one(program, symbol, module) {
+                    Ok(link) => links.push(link),
+                    Err(error) => debug!(?module, symbol, %error, "no such Cryptoki function"),
+                }
+            }
+            if !links.is_empty() {
+                info!(path = ?module, "watching PKCS#11 module");
+            }
+            // Kept even if empty: OpenSSL's pkcs11 provider is no module itself, but loads one.
+            self.attached.insert(*id, links);
         }
     }
 
