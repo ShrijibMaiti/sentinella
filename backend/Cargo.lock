@@ -2926,6 +2926,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "temporalio-client",
  "temporalio-common",
  "temporalio-macros",

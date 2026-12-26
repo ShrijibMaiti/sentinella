@@ -13,6 +13,8 @@ const TABS = [
   ['Remediation', '/app/remediation'],
   ['Ledger', '/app/ledger'],
 ]
+// Only admins read scan requests: they hold the names and emails of the people who sent them.
+const ADMIN_TABS = [['Requests', '/app/requests']]
 
 const STATUS = {
   live: ['Live', 'bg-primary'],
@@ -80,7 +82,9 @@ function AccountMenu() {
           </div>
         </dl>
         <p className="border-t border-line px-2.5 py-2 font-sans text-[13px] leading-snug text-muted">
-          {session?.role === 'viewer' ? 'Viewers read everything and change nothing.' : 'You can stage, promote and roll back migrations.'}
+          {session?.role === 'viewer'
+            ? 'Viewers read everything and change nothing.'
+            : 'You can stage, promote and roll back migrations.'}
         </p>
         <button
           type="button"
@@ -96,18 +100,26 @@ function AccountMenu() {
 }
 
 export default function ConsoleTopBar() {
+  const session = useSession()
+  const tabs = session?.role === 'admin' ? [...TABS, ...ADMIN_TABS] : TABS
   return (
     <header className="sticky top-0 z-20 border-b border-line bg-ground">
-      <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:bg-panel focus:px-3 focus:py-2">
+      <a
+        href="#main"
+        className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:bg-panel focus:px-3 focus:py-2"
+      >
         Skip to content
       </a>
       <div className="flex flex-wrap items-center gap-x-6 px-4 md:px-6">
         <NavLink to="/app" end className="flex h-14 items-center rounded-sm" aria-label="Sentinella console, overview">
           <Wordmark />
         </NavLink>
-        <nav aria-label="Console" className="order-last -mx-4 w-[calc(100%+2rem)] overflow-x-auto px-4 lg:order-none lg:mx-0 lg:w-auto lg:px-0">
+        <nav
+          aria-label="Console"
+          className="order-last -mx-4 w-[calc(100%+2rem)] overflow-x-auto px-4 lg:order-none lg:mx-0 lg:w-auto lg:px-0"
+        >
           <ul className="flex font-mono text-xs lg:gap-1 lg:text-[13px]">
-            {TABS.map(([label, to, end]) => (
+            {tabs.map(([label, to, end]) => (
               <li key={to} className="shrink-0">
                 <NavLink
                   to={to}

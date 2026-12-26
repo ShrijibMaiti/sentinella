@@ -8,9 +8,10 @@ const CONTROLS = [
     name: 'request',
     legend: 'Request',
     options: [
-      { label: 'payments-api :443', value: { fqdn: 'payments-api.internal', port: 443, proto: 'tcp' } },
-      { label: 'payments-api :22', value: { fqdn: 'payments-api.internal', port: 22, proto: 'tcp' } },
-      { label: 'billing :443', value: { fqdn: 'billing.internal', port: 443, proto: 'tcp' } },
+      { label: 'payments-api :443', value: { host_id: MANIFEST.hosts[0].host_id, port: 443, proto: 'tcp' } },
+      { label: 'payments-api :22', value: { host_id: MANIFEST.hosts[0].host_id, port: 22, proto: 'tcp' } },
+      // A host no manifest lists.
+      { label: 'billing :443', value: { host_id: 'c3a85f20-7e1d-5b49-8f62-1d9e0a4b7c53', port: 443, proto: 'tcp' } },
     ],
   },
   {
@@ -60,10 +61,12 @@ function manifestLines(tampered) {
     ['  "hosts": [', 'host'],
   ]
   m.hosts.forEach((h, i) => {
-    lines.push(['    {'], [`      "fqdn": "${h.fqdn}",`, `fqdn:${h.fqdn}`])
+    lines.push(['    {'], [`      "host_id": "${h.host_id}",`, `host:${h.host_id}`], [`      "fqdn": "${h.fqdn}",`])
+    lines.push([`      "subnet": ${JSON.stringify(h.subnet)},`])
     lines.push([`      "addresses": [${h.addresses.map((a) => `"${a}"`).join(', ')}],`])
     const services = h.services.map((s) => `{ "port": ${s.port}, "proto": "${s.proto}" }`).join(', ')
-    lines.push([`      "services": [${services}]`, `service:${h.fqdn}`], [`    }${i < m.hosts.length - 1 ? ',' : ''}`])
+    lines.push([`      "services": [${services}],`, `service:${h.host_id}`])
+    lines.push([`      "scan_paths": []`], [`    }${i < m.hosts.length - 1 ? ',' : ''}`])
   })
   lines.push(['  ]'], ['}'])
   return lines
@@ -100,7 +103,7 @@ export default function SecurityNote() {
   const result = checkScope(MANIFEST, input)
   const at = result.failed ? STEPS.indexOf(result.failed) : STEPS.length
   // The manifest line each outcome points at; a service check points at the host's services.
-  const mark = !result.failed || result.failed === 'service' ? `service:${input.fqdn}` : result.failed
+  const mark = !result.failed || result.failed === 'service' ? `service:${input.host_id}` : result.failed
 
   return (
     <section id="security" className="border-t border-line px-6 py-24 md:px-10">

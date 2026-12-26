@@ -9,8 +9,10 @@ use super::service::{ACCESS_TOKEN_LIFETIME_SECONDS, REFRESH_TOKEN_LIFETIME_SECON
 /// family is refused like a reused one. An access token was issued before it was revoked, so it
 /// has expired once its revocation is older than an access token lives.
 ///
-/// Returns how many families and revoked tokens were deleted.
-pub async fn prune(pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
+/// A closed scan request goes 90 days after it was closed: it holds someone's name and email.
+///
+/// Returns how many families, revoked tokens and closed scan requests were deleted.
+pub async fn prune(pool: &PgPool) -> Result<(u64, u64, u64), sqlx::Error> {
     let families = sqlx::query(
         "DELETE FROM refresh_token_families WHERE updated_at < now() - make_interval(secs => $1)",
     )
@@ -23,7 +25,16 @@ pub async fn prune(pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
     .bind(ACCESS_TOKEN_LIFETIME_SECONDS as f64)
     .execute(pool)
     .await?;
-    Ok((families.rows_affected(), tokens.rows_affected()))
+    let requests = sqlx::query(
+        "DELETE FROM scan_requests WHERE status = 'closed' AND updated_at < now() - interval '90 days'",
+    )
+    .execute(pool)
+    .await?;
+    Ok((
+        families.rows_affected(),
+        tokens.rows_affected(),
+        requests.rows_affected(),
+    ))
 }
 
 #[cfg(test)]
@@ -49,7 +60,17 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(prune(&pool).await.unwrap(), (1, 1));
+        sqlx::query(
+            "INSERT INTO scan_requests (id, name, email, organisation, estate, status, updated_at) VALUES
+                (gen_random_uuid(), 'a', 'a@b.c', 'o', 'e', 'closed', now() - interval '91 days'),
+                (gen_random_uuid(), 'a', 'a@b.c', 'o', 'e', 'new', now() - interval '91 days'),
+                (gen_random_uuid(), 'a', 'a@b.c', 'o', 'e', 'closed', now() - interval '89 days')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(prune(&pool).await.unwrap(), (1, 1, 1));
         let left = |table: &'static str| {
             let pool = pool.clone();
             async move {

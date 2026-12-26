@@ -37,7 +37,7 @@ impl ControlPlane for Service {
         request: Request<Streaming<Observation>>,
     ) -> Result<Response<Ack>, Status> {
         let scope = self.authorizer.scope();
-        let agent = caller(scope, &request)
+        let agent = caller(&scope, &request)
             .ok_or_else(|| Status::permission_denied("this host is not in scope"))?;
         scope
             .authorize_host(agent.host_id, Utc::now())
@@ -71,7 +71,7 @@ impl ControlPlane for Service {
         request: Request<ScopeRequest>,
     ) -> Result<Response<SignedScope>, Status> {
         let scope = self.authorizer.scope();
-        let host = caller(scope, &request);
+        let host = caller(&scope, &request);
         let agent_version = request.get_ref().current_version;
         let peer = request.remote_addr();
         match host {

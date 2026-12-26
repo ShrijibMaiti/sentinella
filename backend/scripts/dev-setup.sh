@@ -75,6 +75,6 @@ Ready. Run these from backend/, in two terminals. The first also serves the cons
   cargo run -p sentinella-agent -- .dev/agent https://localhost:7443
 The agent sees live traffic and puts proxies in front of services only as root:
   cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7443
-Then move a service through its lifecycle, one state at a time:
-  cargo run -p sentinella-control-plane --bin sentinella-remediate -- .dev/control-plane agent.dev.test 8443 discovered staged
+Then move a service through its lifecycle from the console, or one state at a time with:
+  cargo run -p sentinella-control-plane --bin sentinella-remediate -- .dev/control-plane agent.dev.test 8443 stage
 MSG

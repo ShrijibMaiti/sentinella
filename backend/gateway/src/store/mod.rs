@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use axum::{http::StatusCode, Json};
+use serde::Serialize;
 use uuid::Uuid;
 
 use sentinella_types::{
-    finding::Finding,
-    remediation::{PlanItem, Policy, Remediation},
+    finding::{Finding, RiskLevel},
+    remediation::{PlanItem, Policy, Remediation, RemediationClass},
     service::{GraphEdge, Service},
 };
 
@@ -52,12 +55,82 @@ pub trait EstateStore: Send + Sync {
     async fn findings(&self, after: Option<Uuid>, limit: usize)
         -> Result<Vec<Finding>, StoreError>;
     async fn finding_count(&self) -> Result<u64, StoreError>;
+    /// Findings counted per service and per risk level, so the console never loads them all.
+    async fn finding_summary(&self) -> Result<FindingSummary, StoreError>;
     async fn finding_detail(&self, id: Uuid) -> Result<Option<FindingDetail>, StoreError>;
     async fn plan_items(&self) -> Result<Vec<PlanItem>, StoreError>;
     /// The open ones.
     async fn remediations(&self) -> Result<Vec<Remediation>, StoreError>;
     /// The `policy` row of a service, `None` if no one has set one.
     async fn policy(&self, service_id: Uuid) -> Result<Option<Policy>, StoreError>;
+}
+
+/// `GET /api/findings/summary`.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct FindingSummary {
+    pub total: u64,
+    /// Each risk level, and `unscored` for findings the scorer has not reached.
+    pub by_risk: BTreeMap<&'static str, u64>,
+    /// Services with findings, in id order.
+    pub services: Vec<ServiceFindings>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ServiceFindings {
+    pub service_id: Uuid,
+    pub findings: u64,
+    /// The worst level among its scored findings.
+    pub risk: Option<RiskLevel>,
+    pub classes: Vec<RemediationClass>,
+}
+
+impl FindingSummary {
+    /// From counts of findings that share a service, a risk level and a class.
+    pub fn from_groups(
+        groups: impl IntoIterator<
+            Item = (
+                Option<Uuid>,
+                Option<RiskLevel>,
+                Option<RemediationClass>,
+                u64,
+            ),
+        >,
+    ) -> Self {
+        let mut summary = FindingSummary {
+            by_risk: RiskLevel::ALL
+                .iter()
+                .map(|r| r.as_str())
+                .chain(["unscored"])
+                .map(|r| (r, 0))
+                .collect(),
+            ..Default::default()
+        };
+        let mut services: BTreeMap<Uuid, ServiceFindings> = BTreeMap::new();
+        for (service_id, risk, class, count) in groups {
+            summary.total += count;
+            *summary
+                .by_risk
+                .entry(risk.map_or("unscored", RiskLevel::as_str))
+                .or_default() += count;
+            let Some(service_id) = service_id else {
+                continue;
+            };
+            let service = services.entry(service_id).or_insert(ServiceFindings {
+                service_id,
+                findings: 0,
+                risk: None,
+                classes: Vec::new(),
+            });
+            service.findings += count;
+            service.risk = service.risk.max(risk);
+            if let Some(class) = class.filter(|c| !service.classes.contains(c)) {
+                service.classes.push(class);
+                service.classes.sort();
+            }
+        }
+        summary.services = services.into_values().collect();
+        summary
+    }
 }
 
 /// Serves the fixtures. No persistence.
@@ -97,6 +170,14 @@ impl EstateStore for InMemoryEstateStore {
 
     async fn finding_count(&self) -> Result<u64, StoreError> {
         Ok(crate::fixtures::findings().len() as u64)
+    }
+
+    async fn finding_summary(&self) -> Result<FindingSummary, StoreError> {
+        Ok(FindingSummary::from_groups(
+            crate::fixtures::findings()
+                .into_iter()
+                .map(|f| (f.service_id, f.risk_level, f.remediation_class, 1)),
+        ))
     }
 
     async fn finding_detail(&self, id: Uuid) -> Result<Option<FindingDetail>, StoreError> {
@@ -140,6 +221,29 @@ mod tests {
             .await
             .unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_service_takes_its_worst_risk_and_every_class() {
+        use RemediationClass::{Interposer, Proxy};
+        use RiskLevel::{High, Low};
+        let (a, b) = (Uuid::from_u128(2), Uuid::from_u128(1));
+        let summary = FindingSummary::from_groups([
+            (Some(a), Some(Low), Some(Proxy), 2),
+            (Some(a), Some(High), Some(Interposer), 1),
+            (Some(a), None, None, 4),
+            (Some(b), Some(Low), Some(Proxy), 1),
+            (None, Some(High), None, 3),
+        ]);
+        assert_eq!(summary.total, 11);
+        assert_eq!(summary.by_risk["high"], 4);
+        assert_eq!(summary.by_risk["unscored"], 4);
+        assert_eq!(summary.by_risk["critical"], 0);
+        let ids: Vec<_> = summary.services.iter().map(|s| s.service_id).collect();
+        assert_eq!(ids, [b, a]);
+        let a = &summary.services[1];
+        assert_eq!((a.findings, a.risk), (7, Some(High)));
+        assert_eq!(a.classes, [Interposer, Proxy]);
     }
 
     #[tokio::test]

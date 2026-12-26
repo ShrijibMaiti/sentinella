@@ -77,7 +77,7 @@ impl Agents {
 
         let (id, to) = (command.remediation_id.clone(), command.to());
         info!(actor, host = %host.fqdn, port, id, ?to, "remediation requested");
-        let client = self.connect(host).await;
+        let client = self.connect(&host).await;
         let mut client =
             client.inspect_err(|error| warn!(actor, %error, "cannot give the command"))?;
         let result = tokio::time::timeout(COMMAND_TIMEOUT, client.execute_remediation(command));
@@ -95,7 +95,8 @@ impl Agents {
         &self,
         host_id: Uuid,
     ) -> Result<impl Stream<Item = Result<HandshakeEvent, Status>>, Status> {
-        let host = self.authorizer.scope().authorize_host(host_id, Utc::now());
+        let scope = self.authorizer.scope();
+        let host = scope.authorize_host(host_id, Utc::now());
         let host = host.map_err(|denied| Status::permission_denied(denied.to_string()))?;
         let mut client = self.connect(host).await?;
         let events = client.stream_handshakes(StreamHandshakesRequest {}).await?;
