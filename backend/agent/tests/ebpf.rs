@@ -149,6 +149,8 @@ async fn tells_a_key_in_a_module_from_one_in_a_file() {
         "tls",
         "--id",
         "01",
+        "--pin",
+        "1234",
     ]));
     let ports = [free_port(), free_port()];
     let keys = ["pkcs11:token=t;object=tls;type=private", "file.key"];
