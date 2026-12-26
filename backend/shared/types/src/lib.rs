@@ -35,6 +35,7 @@ macro_rules! wire_enum {
     };
 }
 
+pub mod cbom;
 pub mod event;
 pub mod finding;
 pub mod id;
