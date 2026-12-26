@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -89,36 +90,102 @@ async fn sees_both_ends_of_a_handshake() {
     assert_eq!(seen, expected.into_iter().flatten().collect());
 }
 
-/// Also needs the testbed: its SoftHSM server keeps its key in the token. A second server, started
-/// in the same container, has the token's module loaded too but signs with a key from a file.
+/// Two servers load a SoftHSM token through pkcs11-provider, but only one signs with the token's
+/// key; the other's is in a file. Also needs `softhsm2` and `pkcs11-provider`.
 #[tokio::test]
-#[ignore = "needs root and the testbed"]
+#[ignore = "needs root, softhsm2 and pkcs11-provider"]
 async fn tells_a_key_in_a_module_from_one_in_a_file() {
-    let container = |script: &str| {
-        let mut command = Command::new("docker");
-        command.args(["exec", "sentinella-testbed-softhsm-1", "sh", "-c", script]);
-        command.stdin(Stdio::null()).stdout(Stdio::null());
-        assert!(command.status().unwrap().success(), "{script}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().display();
+    let modules = [
+        "/usr/lib/softhsm/libsofthsm2.so",
+        "/usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so",
+    ];
+    let module = modules.into_iter().find(|m| Path::new(m).exists());
+    let module = module.expect("softhsm2 is not installed");
+    // Loaded early, so the server with the file key has the module too.
+    let config = format!(
+        "openssl_conf = init\n[init]\nproviders = providers\n[providers]\n\
+         default = default_provider\npkcs11 = pkcs11_provider\n[default_provider]\nactivate = 1\n\
+         [pkcs11_provider]\npkcs11-module-path = {module}\npkcs11-module-token-pin = 1234\n\
+         pkcs11-module-load-behavior = early\nactivate = 1\n"
+    );
+    std::fs::write(dir.path().join("openssl.cnf"), config).unwrap();
+    let tokens = format!("directories.tokendir = {path}/tokens\n");
+    std::fs::write(dir.path().join("softhsm2.conf"), tokens).unwrap();
+    std::fs::create_dir(dir.path().join("tokens")).unwrap();
+    let softhsm = format!("{path}/softhsm2.conf");
+    let step = |command: &mut Command| {
+        command
+            .current_dir(dir.path())
+            .env("SOFTHSM2_CONF", &softhsm);
+        assert!(command.status().unwrap().success(), "{command:?}");
     };
-    // Made without the token's configuration, which could put the key in the token.
-    container(
-        "unset OPENSSL_CONF; openssl req -x509 -newkey rsa:2048 -noenc -subj /CN=file \
-         -keyout /tmp/file.key -out /tmp/file.crt 2>/dev/null",
-    );
-    container(
-        "timeout 60 openssl s_server -accept 9443 -www -cert /tmp/file.crt -key /tmp/file.key \
-         >/dev/null 2>&1 &",
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    for key in ["token", "file"] {
+        let generate = "genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out";
+        step(&mut openssl(&format!("{generate} {key}.key")));
+        step(&mut openssl(&format!(
+            "req -x509 -key {key}.key -subj /CN={key} -out {key}.crt"
+        )));
+    }
+    let mut token = Command::new("softhsm2-util");
+    step(token.args([
+        "--init-token",
+        "--free",
+        "--label",
+        "t",
+        "--pin",
+        "1234",
+        "--so-pin",
+        "1234",
+    ]));
+    let mut import = Command::new("softhsm2-util");
+    step(import.args([
+        "--import",
+        "token.key",
+        "--token",
+        "t",
+        "--label",
+        "tls",
+        "--id",
+        "01",
+    ]));
+    let ports = [free_port(), free_port()];
+    let keys = ["pkcs11:token=t;object=tls;type=private", "file.key"];
+    let _servers: Vec<Server> = (ports.iter().zip(keys).zip(["token.crt", "file.crt"]))
+        .map(|((port, key), certificate)| {
+            let mut server = openssl(&format!(
+                "s_server -accept {port} -www -cert {certificate} -key {key}"
+            ));
+            server
+                .current_dir(dir.path())
+                .env("SOFTHSM2_CONF", &softhsm);
+            server.env("OPENSSL_CONF", dir.path().join("openssl.cnf"));
+            Server(server.spawn().unwrap())
+        })
+        .collect();
+    for port in ports {
+        let listening = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        let started = std::time::Instant::now();
+        while !listening() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{port} never listened"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 
     let snapshot = Snapshot::take(&Snapshot::default()).unwrap();
-    assert!(snapshot.servers[&8447].key_in_hardware);
+    // The processes alone cannot tell them apart.
+    for port in ports {
+        assert!(snapshot.servers[&port].key_in_hardware, "{port}");
+    }
     let mut probe = Probe::load().unwrap();
     probe.watch(&snapshot.libraries, &snapshot.modules);
-    for port in [8443, 9443] {
-        container(&format!(
-            "openssl s_client -connect 127.0.0.1:{port} </dev/null >/dev/null 2>&1"
-        ));
+    for port in ports {
+        let client = openssl(&format!("s_client -connect 127.0.0.1:{port}")).status();
+        assert!(client.unwrap().success());
     }
 
     let mut seen = std::collections::BTreeMap::new();
@@ -128,7 +195,7 @@ async fn tells_a_key_in_a_module_from_one_in_a_file() {
         for event in events.unwrap() {
             let port = event.local.port();
             match event.handshake {
-                Some(served) if served.is_server && [8443, 9443].contains(&port) => {
+                Some(served) if served.is_server && ports.contains(&port) => {
                     assert!(served.key_used);
                     seen.insert(port, served.key_in_module);
                 }
@@ -136,5 +203,13 @@ async fn tells_a_key_in_a_module_from_one_in_a_file() {
             }
         }
     }
-    assert_eq!(seen, [(8443, true), (9443, false)].into());
+    assert_eq!(seen, [(ports[0], true), (ports[1], false)].into());
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
