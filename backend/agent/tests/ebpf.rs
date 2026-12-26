@@ -185,9 +185,12 @@ async fn tells_a_key_in_a_module_from_one_in_a_file() {
     }
     let mut probe = Probe::load().unwrap();
     probe.watch(&snapshot.libraries, &snapshot.modules);
+    // The probe reports a handshake once data flows, so each client asks for a page.
+    std::fs::write(dir.path().join("request"), "GET / HTTP/1.0\r\n\r\n").unwrap();
     for port in ports {
-        let client = openssl(&format!("s_client -connect 127.0.0.1:{port}")).status();
-        assert!(client.unwrap().success());
+        let request = std::fs::File::open(dir.path().join("request")).unwrap();
+        let mut client = openssl(&format!("s_client -connect 127.0.0.1:{port} -ign_eof"));
+        assert!(client.stdin(request).status().unwrap().success());
     }
 
     let mut seen = std::collections::BTreeMap::new();
