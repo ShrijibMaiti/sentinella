@@ -9,6 +9,16 @@ import { Chip, Empty, Loaded, Node, PageHead, StateChip } from '../ui.jsx'
 const GAP_REASON = { never_seen: 'never seen by any method', stale_scan: 'nothing new for two hours' }
 const rank = (risk) => (risk ? RISKS.indexOf(risk) : RISKS.length)
 
+/** Shown when the weakest is what only some current clients get. */
+function SomeClients({ counts: [clients, of] }) {
+  if (clients === of) return null
+  return (
+    <span className="text-[11px] text-faint">
+      {clients} of {of} clients
+    </span>
+  )
+}
+
 function DiscoveryTable({ rows }) {
   if (!rows.length) {
     return (
@@ -56,6 +66,7 @@ function DiscoveryTable({ rows }) {
                   <span className="flex flex-col items-start gap-1">
                     <span className="text-ink">{row.group}</span>
                     <StateChip state={primitiveState(row.group)} />
+                    <SomeClients counts={row.groupClients} />
                   </span>
                 ) : (
                   <span className="text-faint">not observed</span>
@@ -66,6 +77,7 @@ function DiscoveryTable({ rows }) {
                   <span className="flex flex-col items-start gap-1">
                     <span className="text-ink">{row.sigalg}</span>
                     <StateChip state={primitiveState(row.sigalg)} />
+                    <SomeClients counts={row.sigalgClients} />
                   </span>
                 ) : (
                   <span className="text-faint">not observed</span>

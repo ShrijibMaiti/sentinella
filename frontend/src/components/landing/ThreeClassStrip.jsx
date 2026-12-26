@@ -43,7 +43,7 @@ export default function ThreeClassStrip() {
         </h2>
         <p className="mt-6 max-w-[26rem] leading-relaxed text-muted">
           Which answer a service gets depends on what can safely be changed. The ones it can't fix are shown as plainly
-          as the ones it can. Sorting services automatically is in development.
+          as the ones it can.
         </p>
         <a
           href="#how"

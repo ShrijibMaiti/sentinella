@@ -25,7 +25,6 @@ const STAGES = [
     name: 'Assure',
     text: 'Every step recorded in a signed, append-only ledger.',
     nodes: ['ledger'],
-    building: true,
   },
 ]
 

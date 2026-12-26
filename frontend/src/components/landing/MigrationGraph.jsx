@@ -115,7 +115,6 @@ export default function MigrationGraph({ stage }) {
           <Node
             icon={Split}
             title="Classify"
-            aside="in development"
             dim={dim('classify')}
             lit={lit('classify')}
             className="sm:mt-8"
@@ -161,7 +160,6 @@ export default function MigrationGraph({ stage }) {
           <Node
             icon={ScrollText}
             title="Ledger"
-            aside="in development"
             dim={dim('ledger')}
             lit={lit('ledger')}
             className="sm:col-start-1 sm:row-start-2 sm:mt-8"

@@ -13,6 +13,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The team keeps AI attribution out of its history: no co-author trailer, no generated-by line.
+  attribution:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: No AI attribution in commits or the description
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          pattern='co-authored-by:.*(claude|anthropic)|generated with \[?claude'
+          found=0
+          if git log --format='%h %s%n%b' "$BASE..$HEAD" | grep -inE "$pattern"; then
+            echo "::error::Remove the lines above from those commit messages."
+            found=1
+          fi
+          if printf '%s\n' "$BODY" | grep -inE "$pattern"; then
+            echo "::error::Remove the lines above from the pull request description."
+            found=1
+          fi
+          exit "$found"
+
   backend:
     runs-on: ubuntu-latest
     timeout-minutes: 30
