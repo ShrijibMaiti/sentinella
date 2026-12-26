@@ -104,7 +104,12 @@ function LedgerEntry({ entry, publicKey }) {
         <span className="text-muted"> · {event.actor}</span>
       </span>
       <span className="ml-auto flex items-center gap-2">
-        {!publicKey || check.isPending ? (
+        {publicKey && !publicKey.trusted ? (
+          <span className="flex items-center gap-1 text-refused">
+            <ShieldX aria-hidden="true" className="size-3.5" />
+            not checked: untrusted key
+          </span>
+        ) : !publicKey || check.isPending ? (
           <span className="text-faint">checking…</span>
         ) : verified ? (
           <span className="flex items-center gap-1 text-ink" title="Its proof leads to the tree head, and both the Ed25519 and the ML-DSA-65 signature on that hold">
@@ -123,6 +128,31 @@ function LedgerEntry({ entry, publicKey }) {
   )
 }
 
+const grouped = (hex) => hex.match(/.{1,4}/g).join(' ')
+
+/** Which key signed the ledger, and whether this console was built to trust it. */
+function KeyNote({ publicKey }) {
+  if (!publicKey.trusted) {
+    return (
+      <p role="alert" className="flex gap-2 text-sm leading-relaxed text-ink">
+        <ShieldX aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-refused" />
+        <span>
+          The gateway signs with a key this console does not trust, so no entry is checked. Signed by{' '}
+          <span className="font-mono text-xs break-all">{grouped(publicKey.fingerprint)}</span>.
+        </span>
+      </p>
+    )
+  }
+  if (publicKey.pinned) return null
+  return (
+    <p className="text-xs leading-relaxed text-muted">
+      Signed by <span className="font-mono break-all text-ink">{grouped(publicKey.fingerprint)}</span>. Compare it with the{' '}
+      <span className="font-mono">ledger_key</span> the control plane logs at startup, or build the console with{' '}
+      <span className="font-mono">VITE_LEDGER_KEY_SHA256</span> set to it so no other key is trusted.
+    </p>
+  )
+}
+
 function LedgerTimeline() {
   const ledger = useLedger()
   const key = useLedgerKey()
@@ -137,7 +167,8 @@ function LedgerTimeline() {
     )
   }
   return (
-    <Node icon={BookLock} title="Ledger" bodyClassName="p-3">
+    <Node icon={BookLock} title="Ledger" aside={key.data && (key.data.pinned ? 'key pinned' : 'key not pinned')} bodyClassName="space-y-3 p-3">
+      {key.data && <KeyNote publicKey={key.data} />}
       <Loaded query={ledger} rows={4}>
         {(page) =>
           page.items?.length ? (

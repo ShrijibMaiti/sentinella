@@ -19,6 +19,12 @@ const concat = (...parts) => {
 
 const sha256 = async (...parts) => new Uint8Array(await crypto.subtle.digest('SHA-256', concat(...parts)))
 const leafHash = (data) => sha256(Uint8Array.of(0), data)
+
+/** SHA-256 of both halves of the ledger key, as hex: what the control plane logs as `ledger_key`. */
+export async function keyFingerprint(publicKey) {
+  const digest = await sha256(fromHex(publicKey.ed25519), fromHex(publicKey.ml_dsa_65))
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
 const nodeHash = (left, right) => sha256(Uint8Array.of(1), left, right)
 const equal = (a, b) => a.length === b.length && a.every((byte, i) => byte === b[i])
 
