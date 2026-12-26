@@ -183,11 +183,15 @@ fn parameter_set_identifier_and_curve(
 ) -> (Option<String>, Option<String>) {
     match primitive {
         Primitive::MlKem => (
-            parameter.and_then(|p| p.strip_prefix("ML-KEM-")).map(str::to_string),
+            parameter
+                .and_then(|p| p.strip_prefix("ML-KEM-"))
+                .map(str::to_string),
             None,
         ),
         Primitive::MlDsa => (
-            parameter.and_then(|p| p.strip_prefix("ML-DSA-")).map(str::to_string),
+            parameter
+                .and_then(|p| p.strip_prefix("ML-DSA-"))
+                .map(str::to_string),
             None,
         ),
         _ => match parameter {

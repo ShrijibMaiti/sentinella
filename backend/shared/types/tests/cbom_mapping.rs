@@ -214,7 +214,11 @@ fn table_test_of_the_mapping() {
         );
         let component = &bom.components[0];
 
-        assert_eq!(component.name, case.expected_name, "name for {:?}", case.primitive);
+        assert_eq!(
+            component.name, case.expected_name,
+            "name for {:?}",
+            case.primitive
+        );
         assert_eq!(component.bom_ref, f.id.to_string());
         assert_eq!(component.crypto_properties.asset_type, "algorithm");
         assert_eq!(
@@ -231,12 +235,18 @@ fn table_test_of_the_mapping() {
                 .parameter_set_identifier
                 .as_deref(),
             case.expected_param_id,
-            "param id for {:?}", case.primitive
+            "param id for {:?}",
+            case.primitive
         );
         assert_eq!(
-            component.crypto_properties.algorithm_properties.curve.as_deref(),
+            component
+                .crypto_properties
+                .algorithm_properties
+                .curve
+                .as_deref(),
             case.expected_curve,
-            "curve for {:?}", case.primitive
+            "curve for {:?}",
+            case.primitive
         );
         assert_eq!(
             component
@@ -244,14 +254,25 @@ fn table_test_of_the_mapping() {
                 .algorithm_properties
                 .nist_quantum_security_level,
             case.expected_pq_level,
-            "pq level for {:?}/{:?}", case.primitive, case.parameter
+            "pq level for {:?}/{:?}",
+            case.primitive,
+            case.parameter
         );
         assert_eq!(component.evidence.occurrences[0].location, "10.0.0.5:443");
 
-        let host_prop = component.properties.iter().find(|p| p.name == "sentinella:host");
-        assert_eq!(host_prop.map(|p| p.value.as_str()), Some("db01.internal.example.com"));
+        let host_prop = component
+            .properties
+            .iter()
+            .find(|p| p.name == "sentinella:host");
+        assert_eq!(
+            host_prop.map(|p| p.value.as_str()),
+            Some("db01.internal.example.com")
+        );
 
-        let how_found_prop = component.properties.iter().find(|p| p.name == "sentinella:how_found");
+        let how_found_prop = component
+            .properties
+            .iter()
+            .find(|p| p.name == "sentinella:how_found");
         assert_eq!(how_found_prop.map(|p| p.value.as_str()), Some("ebpf"));
     }
 }

@@ -5,11 +5,11 @@
 //! `spdx.schema.json` dependencies) under `shared/types/tests/fixtures/` — do not fetch it at
 //! test time, since tests must stay offline/reproducible in CI.
 
+use chrono::{TimeZone, Utc};
 use jsonschema::{Retrieve, Uri, Validator};
 use sentinella_types::cbom::generate;
 use sentinella_types::finding::{Finding, HowFound, Primitive, Usage};
 use sentinella_types::service::Host;
-use chrono::{TimeZone, Utc};
 use uuid::Uuid;
 
 /// Resolves `$ref`s in `bom-1.6.schema.json` (`jsf-0.82.schema.json`, `spdx.schema.json`) from
