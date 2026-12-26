@@ -3,11 +3,11 @@ import { ArrowLeftRight, ClipboardList, ShieldAlert, Undo2, Zap } from 'lucide-r
 import { useRef } from 'react'
 import { useSearchParams } from 'react-router'
 import { api } from '../../api/client.js'
-import { CLASS_LABEL, LIFECYCLE, STATE_LABEL, cryptoState, serviceRows } from '../../lib/estate.js'
+import { CLASS_LABEL, LIFECYCLE, STATE_LABEL, cryptoState, primitiveState, serviceRows } from '../../lib/estate.js'
 import { ago } from '../../lib/format.js'
 import { classReason } from '../../lib/why.js'
-import { canAct, useEstate, useFindings, usePlanItems, usePolicy, useRemediations, useSession } from '../data.js'
-import { Empty, InDevelopment, Loaded, Node, PageHead, QueryError, StateChip, Well, primaryButton, secondaryButton } from '../ui.jsx'
+import { canAct, useEstate, useFindings, useGraph, usePlanItems, usePolicy, useRemediations, useSession } from '../data.js'
+import { Empty, Loaded, Node, PageHead, QueryError, StateChip, Well, primaryButton, secondaryButton } from '../ui.jsx'
 
 const CLASSES = [
   ['interposer', Zap],
@@ -55,7 +55,8 @@ function Lifecycle({ current, pending }) {
   )
 }
 
-function MigrationCard({ remediation, name, mayAct }) {
+function MigrationCard({ remediation, row, mayAct }) {
+  const name = row?.name ?? remediation.service_id
   const step = useStep(remediation)
   const current = LIFECYCLE.indexOf(remediation.state)
   const action = step.isPending ? step.variables : null
@@ -64,6 +65,8 @@ function MigrationCard({ remediation, name, mayAct }) {
   const previous = LIFECYCLE[current - 1]
   // The gateway refuses to roll back a service that refuses classical clients.
   const strict = usePolicy(remediation.service_id).data?.non_downgradable
+  // Refused clients never complete a handshake, so a classical one got past Sentinella.
+  const bypassed = strict && primitiveState(row?.group) === 'classical'
   const Icon = CLASSES.find(([c]) => c === remediation.class)[1]
 
   return (
@@ -74,6 +77,15 @@ function MigrationCard({ remediation, name, mayAct }) {
         <StateChip state={cryptoState(remediation.state)} />
         <span className="ml-auto text-faint">updated {ago(remediation.updated_at)}</span>
       </div>
+      {bypassed && (
+        <p role="alert" className="flex gap-2 text-sm leading-relaxed text-ink">
+          <StateChip state="refused" />
+          <span>
+            {row.groupClients[0]} of {row.groupClients[1]} current clients still get {row.group}, which this service refuses: they reach it
+            without going through Sentinella, such as over a container network.
+          </span>
+        </p>
+      )}
       {mayAct && !remediation.closed_at && (
         <div className="flex flex-wrap gap-2 border-t border-line pt-3">
           {remediation.state === 'discovered' ? (
@@ -240,10 +252,10 @@ export default function Remediation() {
   const tab = CLASSES.some(([c]) => c === params.get('class')) ? params.get('class') : busiest
   const estate = useEstate()
   const findings = useFindings({ complete: true })
-  const rows = serviceRows(estate.data, findings.all, undefined, remediations.data)
-  const name = (id) => rows.find((r) => r.id === id)?.name ?? id
+  const graph = useGraph()
+  const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
+  const row = (id) => rows.find((r) => r.id === id)
   const items = (remediations.data ?? []).filter((r) => r.class === tab)
-  const waiting = rows.filter((r) => r.classes.includes(tab) && !r.remediation)
   const count = (c) => (c === 'plan' ? rows.filter((r) => r.classes.includes('plan')).length : (remediations.data ?? []).filter((r) => r.class === c).length)
   const migrating = rows.filter((r) => r.remediation)
 
@@ -279,7 +291,7 @@ export default function Remediation() {
                 {items.length ? (
                   <div className="grid gap-4 lg:grid-cols-2">
                     {items.map((r) => (
-                      <MigrationCard key={r.id} remediation={r} name={name(r.service_id)} mayAct={mayAct} />
+                      <MigrationCard key={r.id} remediation={r} row={row(r.service_id)} mayAct={mayAct} />
                     ))}
                   </div>
                 ) : (
@@ -288,19 +300,6 @@ export default function Remediation() {
                       ? 'Services on dynamically linked OpenSSL 3.5 or newer land here. Each takes one restart and no code change.'
                       : 'Services the interposer cannot reach land here, fronted by a hybrid TLS proxy.'}
                   </Empty>
-                )}
-                {waiting.length > 0 && (
-                  <section className="space-y-1.5">
-                    <h2 className="flex items-center gap-2 font-mono text-xs text-muted">
-                      Sorted here, not started <InDevelopment />
-                    </h2>
-                    {waiting.map((r) => (
-                      <Well key={r.id} className="flex-wrap">
-                        <span className="min-w-0 break-all">{r.name}</span>
-                        <span className="ml-auto text-faint">starting a migration from the console comes with the orchestrator</span>
-                      </Well>
-                    ))}
-                  </section>
                 )}
               </div>
             )}

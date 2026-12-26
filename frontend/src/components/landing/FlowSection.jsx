@@ -25,7 +25,6 @@ const STEPS = [
     name: 'Assure',
     icon: ScrollText,
     text: 'Every step is written to a signed, append-only ledger with inclusion proofs anyone can check.',
-    building: true,
   },
 ]
 

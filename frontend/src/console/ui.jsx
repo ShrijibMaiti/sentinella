@@ -55,9 +55,6 @@ export function Chip({ children, className = '' }) {
 }
 
 /** Marks a feature that is not built yet, wherever it is named. */
-export function InDevelopment({ className = '' }) {
-  return <span className={`rounded border border-line px-1.5 font-mono text-[11px] text-faint ${className}`}>in development</span>
-}
 
 /** Placeholder rows while a query loads. */
 export function Skeleton({ rows = 3, className = '' }) {

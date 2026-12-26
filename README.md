@@ -98,10 +98,10 @@ flowchart LR
 | Control plane ↔ agent mTLS, post-quantum only | ✅ Built and tested |
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
 | Landing page | ✅ Built |
-| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read what the control plane stores in Postgres; findings come a page at a time, and coverage counts the hosts in scope seen in the last two hours. Operators sign in with Argon2id passwords, and sessions survive a restart |
+| Gateway REST API and live stream | ✅ Runs inside the control plane; the stream carries real handshakes. Other routes read what the control plane stores in Postgres; findings come a page at a time, and coverage counts the hosts in scope seen in the last two hours. Operators sign in with Argon2id passwords, and sessions survive a restart |
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
 | CBOM (CycloneDX) export | 🚧 In development |
-| Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself, against a key it can be built to pin |
+| Signed, append-only ledger with inclusion proofs | ✅ Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself, against a key it can be built to pin |
 | Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | ✅ `/api/health` checks handshake success and latency against the SLO, with the services in breach for signed-in users. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export a span per brokered handshake, at INFO level |
 | Operator console | ✅ Built: every view reads the real estate. Each stored finding opens a remediation of its service, or a plan item when no agent can fix it, and commands act on those |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
@@ -165,7 +165,8 @@ cd backend
 
 ```bash
 # once: a local database. The control plane runs its migrations and fills in the scope at startup.
-docker run -d --name sentinella-db -e POSTGRES_PASSWORD=sentinella -e POSTGRES_DB=sentinella \
+docker run -d --name sentinella-db --restart unless-stopped \
+  -e POSTGRES_PASSWORD=sentinella -e POSTGRES_DB=sentinella \
   -p 127.0.0.1:5432:5432 postgres:17
 
 # terminal 1: Temporal, which the control plane gives commands to agents through
@@ -210,6 +211,20 @@ may sign in, each a `viewer`, `operator` or `admin`:
 ```bash
 cargo run -p sentinella-control-plane --bin sentinella-operator -- <username> operator
 ```
+
+### 6. The demo
+
+With all of the above running, this takes one proxied testbed service from classical to hybrid to
+refusing classical clients through the console's API, checks each step with `openssl`, and then
+checks every ledger entry with the console's own code:
+
+```bash
+backend/scripts/demo.sh 8445           # any proxied port; it must be at discovered
+backend/scripts/demo.sh 8445 --reset   # allow classical clients again, back to discovered
+```
+
+Set `VITE_LEDGER_KEY_SHA256` for it as for the console, and the ledger check trusts no other key.
+`frontend/scripts/verify-ledger.mjs` does that check on its own, given an access token.
 
 ## Tests
 
@@ -257,6 +272,14 @@ The eBPF probe only reads memory. It cannot change or block a connection.
 - **Lost protection is reported.** Each minute the agent re-checks every service in `staged` or
   later and reports any it can no longer protect. A service that hasn't been reported for three
   minutes also counts as a problem.
+- **A service that refuses classical clients fails closed.** If its agent stops, the firewall rules
+  stay and refuse every client until the agent is back, rather than let classical clients through.
+  The rules live in the kernel, so after the host restarts they are gone until the agent starts:
+  run the agent at boot, before the services it protects take traffic.
+- **The proxy covers connections to the host's port.** A client that reaches the service another
+  way, such as a container on the same Docker network, gets the service's own TLS. The Estate shows
+  the weakest crypto any current client gets, and a service that refuses classical clients is
+  flagged when one still gets through.
 - **No secrets in Git.** Keys for development and the testbed are generated locally and ignored.
 
 ## Documentation
