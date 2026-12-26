@@ -152,13 +152,9 @@ function Migrations() {
 function Ledger() {
   const ledger = useLedger()
   return (
-    <Node icon={BookLock} title="Ledger" aside={ledger.error?.status === 501 ? 'in development' : undefined} bodyClassName="space-y-1.5 p-3">
+    <Node icon={BookLock} title="Ledger" bodyClassName="space-y-1.5 p-3">
       {ledger.isPending ? (
         <Skeleton rows={2} />
-      ) : ledger.error?.status === 501 ? (
-        <p className="text-sm leading-relaxed text-muted">
-          Signed entries appear here once the ledger is stored. The gateway says: <span className="text-ink">{ledger.error.message}</span>.
-        </p>
       ) : ledger.isError ? (
         <p className="text-sm text-muted">{ledger.error.message}</p>
       ) : ledger.data.items?.length ? (

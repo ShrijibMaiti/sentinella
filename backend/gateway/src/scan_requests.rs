@@ -155,7 +155,7 @@ pub trait ScanRequestStore: Send + Sync {
     ) -> Result<Option<ScanRequest>, StoreError>;
 }
 
-/// For the standalone gateway and the tests. Lost on restart.
+/// For the tests. Lost on restart.
 #[derive(Default)]
 pub struct InMemoryScanRequestStore(Mutex<Vec<ScanRequest>>);
 

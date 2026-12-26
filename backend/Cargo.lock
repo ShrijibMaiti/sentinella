@@ -1138,7 +1138,6 @@ dependencies = [
  "hex",
  "http-body-util",
  "pasetors",
- "sentinella-telemetry",
  "sentinella-types",
  "serde",
  "serde_json",
@@ -1148,7 +1147,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
- "tower-http 0.7.1",
  "tracing",
  "uuid",
 ]

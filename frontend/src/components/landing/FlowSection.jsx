@@ -14,7 +14,6 @@ const STEPS = [
     name: 'Inventory',
     icon: ClipboardCheck,
     text: 'Every finding goes into a cryptographic bill of materials (CycloneDX), ranked by risk: long-lived keys and signatures first.',
-    building: true,
   },
   {
     name: 'Remediate',
@@ -53,7 +52,6 @@ export default function FlowSection() {
                 <div className="flex h-10 items-center gap-2 border-b border-line px-3 font-mono text-xs text-ink">
                   <s.icon aria-hidden="true" className="size-3.5 text-muted" />
                   <h3 className="font-medium">{s.name}</h3>
-                  {s.building && <span className="ml-auto text-[11px] text-faint">in development</span>}
                 </div>
                 <p className="p-3 text-sm leading-relaxed text-muted">{s.text}</p>
                 {i < STEPS.length - 1 && (

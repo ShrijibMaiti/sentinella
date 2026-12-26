@@ -176,17 +176,6 @@ function KeyNote({ publicKey }) {
 function LedgerTimeline() {
   const ledger = useLedger()
   const key = useLedgerKey()
-  if (ledger.error?.status === 501) {
-    return (
-      <Node icon={BookLock} title="Ledger" aside="in development" bodyClassName="space-y-2 p-4">
-        <p className="max-w-[44rem] text-sm leading-relaxed text-muted">
-          Every stage, promotion and rollback will be recorded here as a signed, append-only entry you can check against
-          the signed tree head. The gateway does not serve entries yet:{' '}
-          <span className="text-ink">{ledger.error.message}</span>.
-        </p>
-      </Node>
-    )
-  }
   return (
     <Node
       icon={BookLock}

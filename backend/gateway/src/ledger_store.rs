@@ -17,7 +17,7 @@ pub trait LedgerStore: Send + Sync {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerError {
-    /// No ledger runs here, as in the standalone gateway.
+    /// No ledger runs here, as in the tests.
     Unavailable,
     /// The cursor names no entry.
     BadCursor,
@@ -25,7 +25,8 @@ pub enum LedgerError {
     NotFound,
 }
 
-/// Stands in where no ledger runs: every read answers 501, so nothing looks like an empty ledger.
+/// Stands in where no ledger runs, in tests: every read answers 501, so nothing looks like an empty
+/// ledger.
 #[derive(Debug, Default)]
 pub struct NoLedger;
 

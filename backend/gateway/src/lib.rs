@@ -66,8 +66,7 @@ pub struct RouterConfig {
     pub scan_requests: Arc<dyn scan_requests::ScanRequestStore>,
 }
 
-/// Builds the gateway router with no ledger and no migration events, as the standalone gateway
-/// and the tests run it.
+/// Builds the gateway router with no ledger and no migration events, as the tests run it.
 pub fn router(
     handshakes: broadcast::Sender<HandshakeEvent>,
     token_service: Arc<TokenService>,

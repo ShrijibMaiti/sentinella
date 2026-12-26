@@ -19,8 +19,7 @@ export const useRemediations = () => useQuery({ ...read('/api/remediations'), se
 export const useHealth = () => useQuery({ ...read('/api/health'), refetchInterval: 5_000 })
 export const usePolicy = (serviceId) => useQuery(read(`/api/policy/${serviceId}`))
 export const useFinding = (id) => useQuery({ ...read(`/api/findings/${id}`), enabled: Boolean(id) })
-// The standalone gateway has no ledger and answers 501; asking again will not change that.
-export const useLedger = () => useQuery({ ...read('/api/ledger'), retry: false })
+export const useLedger = () => useQuery(read('/api/ledger'))
 // The gateway serves the key it vouches for, so only a key built into the console says who signed.
 const PINNED = import.meta.env.VITE_LEDGER_KEY_SHA256?.toLowerCase().replace(/[^0-9a-f]/g, '') || null
 
