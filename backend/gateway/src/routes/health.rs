@@ -5,13 +5,14 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use uuid::Uuid;
 
 use crate::{
     auth::{revocation::RevocationStore, service::TokenService},
-    monitor::{HandshakeMetrics, HandshakeMonitor},
+    monitor::{HandshakeMetrics, HandshakeMonitor, Interval, ServiceHandshakeMetrics},
 };
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
@@ -43,6 +44,12 @@ pub struct HealthResponse {
     pub handshakes: HandshakeMetrics,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breaches: Option<Vec<HealthBreach>>,
+    /// Signed-in callers only, like `breaches`: each service's handshakes over the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<BTreeMap<Uuid, ServiceHandshakeMetrics>>,
+    /// Signed-in callers only: handshakes per ten seconds over the window, oldest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<Vec<Interval>>,
 }
 
 fn evaluate_health(metrics: &HandshakeMetrics) -> (HealthStatus, Vec<HealthBreach>) {
@@ -132,8 +139,10 @@ pub async fn health_check(
         version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_seconds: started.elapsed().as_secs(),
         checked_at: Utc::now(),
-        handshakes: metrics,
         breaches: authenticated.then_some(service_breaches),
+        services: authenticated.then(|| metrics.services.clone()),
+        series: authenticated.then(|| metrics.series.clone()),
+        handshakes: metrics,
     })
 }
 

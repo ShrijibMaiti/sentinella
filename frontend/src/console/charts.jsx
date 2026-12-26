@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import { METHOD_LABEL } from '../lib/estate.js'
-import { bucketize } from '../lib/handshakes.js'
 
 // Bottom to top. Classical and refused never touch: the two are too close in lightness to tell
 // apart side by side (validate_palette.js, normal-vision ΔE 12.5), so neutral "failed" sits between.
@@ -19,8 +18,7 @@ const niceMax = (n) => {
 }
 
 /** Handshakes per 10 seconds over the last five minutes, stacked by outcome. */
-export function HandshakeChart({ events, now }) {
-  const buckets = bucketize(events, now)
+export function HandshakeChart({ series: buckets }) {
   const totals = Object.fromEntries(STACK.map(([key]) => [key, buckets.reduce((n, b) => n + b[key], 0)]))
   const max = niceMax(Math.max(0, ...buckets.map((b) => STACK.reduce((n, [key]) => n + b[key], 0))))
   const [hover, setHover] = useState(null)
