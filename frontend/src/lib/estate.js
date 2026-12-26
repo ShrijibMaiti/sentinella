@@ -27,8 +27,6 @@ export function primitiveState(name) {
   return 'classical'
 }
 
-const worst = (levels) => RISKS.find((r) => levels.includes(r)) ?? null
-
 const STRENGTH = { classical: 0, hybrid: 1, pqc: 2 }
 // Agents probe every hour, so a client not seen for two hours before the newest has gone.
 const CURRENT_MS = 2 * 60 * 60 * 1000
@@ -49,12 +47,15 @@ function weakest(edges, field) {
   return { value: weak[0][field], clients: weak.length, of: current.length }
 }
 
-/** One row per service, its weakest current connection first. Any argument may still be loading (undefined). */
-export function serviceRows(estate = [], findings = [], graph, remediations = []) {
+/**
+ * One row per service, its weakest current connection first. `summary` is /api/findings/summary.
+ * Any argument may still be loading (undefined).
+ */
+export function serviceRows(estate = [], summary, graph, remediations = []) {
+  const found = new Map((summary?.services ?? []).map((s) => [s.service_id, s]))
   const edges = [...(graph?.edges ?? [])].sort((a, b) => Date.parse(b.last_seen) - Date.parse(a.last_seen))
   return estate.flatMap((host) =>
     host.services.map((service) => {
-      const found = findings.filter((f) => f.service_id === service.id)
       const own = edges.filter((e) => e.to_service_id === service.id)
       const group = weakest(own, 'group')
       const sigalg = weakest(own, 'sigalg')
@@ -69,9 +70,9 @@ export function serviceRows(estate = [], findings = [], graph, remediations = []
         // How many current clients get that, of how many.
         groupClients: [group.clients, group.of],
         sigalgClients: [sigalg.clients, sigalg.of],
-        risk: worst(found.map((f) => f.risk_level)),
-        classes: [...new Set(found.map((f) => f.remediation_class).filter(Boolean))],
-        findings: found,
+        risk: found.get(service.id)?.risk ?? null,
+        classes: found.get(service.id)?.classes ?? [],
+        findingCount: found.get(service.id)?.findings ?? 0,
         remediation: open ?? null,
         lifecycle: open?.state ?? 'discovered',
       }
@@ -86,9 +87,3 @@ export function cryptoShare(rows) {
   return share
 }
 
-/** Findings per risk level, plus those the scorer has not reached. */
-export function riskCounts(findings) {
-  const counts = Object.fromEntries([...RISKS, 'unscored'].map((r) => [r, 0]))
-  for (const f of findings) counts[f.risk_level ?? 'unscored'] += 1
-  return counts
-}

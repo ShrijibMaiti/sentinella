@@ -6,7 +6,7 @@ import { api } from '../../api/client.js'
 import { CLASS_LABEL, LIFECYCLE, STATE_LABEL, cryptoState, primitiveState, serviceRows } from '../../lib/estate.js'
 import { ago } from '../../lib/format.js'
 import { classReason } from '../../lib/why.js'
-import { canAct, useEstate, useFindings, useGraph, usePlanItems, usePolicy, useRemediations, useSession } from '../data.js'
+import { canAct, useEstate, useFinding, useFindingSummary, useGraph, usePlanItems, usePolicy, useRemediations, useSession } from '../data.js'
 import { Empty, Loaded, Node, PageHead, QueryError, StateChip, Well, primaryButton, secondaryButton } from '../ui.jsx'
 
 const CLASSES = [
@@ -211,28 +211,33 @@ function PolicyToggle({ row, mayAct }) {
   )
 }
 
-function PlanList({ findings, rows }) {
+// Each item reads its own finding, so only the findings with a plan are loaded.
+function PlanEntry({ item, rows }) {
+  const finding = useFinding(item.finding_id).data
+  const service = finding && rows.find((r) => r.id === finding.service_id)
+  return (
+    <li className="space-y-2 rounded border border-line p-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs">
+        <span className="text-ink">{finding?.location ?? item.finding_id}</span>
+        <span className="text-muted">{item.status.replace('_', ' ')}</span>
+        <span className={item.owner ? 'text-muted' : 'text-faint'}>{item.owner ?? 'no owner yet'}</span>
+        <span className="ml-auto text-faint">{item.due ? `due ${ago(item.due)}` : 'no due date'}</span>
+      </div>
+      {finding && <p className="max-w-[48rem] text-sm leading-relaxed text-muted">{classReason({ ...finding, remediation_class: 'plan' }, service)}</p>}
+    </li>
+  )
+}
+
+function PlanList({ rows }) {
   const plans = usePlanItems()
   return (
     <Loaded query={plans} rows={3}>
       {(items) =>
         items.length ? (
           <ul className="space-y-2">
-            {items.map((item) => {
-              const finding = findings.find((f) => f.id === item.finding_id)
-              const service = finding && rows.find((r) => r.id === finding.service_id)
-              return (
-                <li key={item.id} className="space-y-2 rounded border border-line p-3">
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs">
-                    <span className="text-ink">{finding?.location ?? item.finding_id}</span>
-                    <span className="text-muted">{item.status.replace('_', ' ')}</span>
-                    <span className={item.owner ? 'text-muted' : 'text-faint'}>{item.owner ?? 'no owner yet'}</span>
-                    <span className="ml-auto text-faint">{item.due ? `due ${ago(item.due)}` : 'no due date'}</span>
-                  </div>
-                  {finding && <p className="max-w-[48rem] text-sm leading-relaxed text-muted">{classReason({ ...finding, remediation_class: 'plan' }, service)}</p>}
-                </li>
-              )
-            })}
+            {items.map((item) => (
+              <PlanEntry key={item.id} item={item} rows={rows} />
+            ))}
           </ul>
         ) : (
           <Empty title="No plan items">Findings that no fix can reach become plan items with an owner and a due date.</Empty>
@@ -251,9 +256,9 @@ export default function Remediation() {
   const busiest = CLASSES.find(([c]) => (remediations.data ?? []).some((r) => r.class === c && !r.closed_at))?.[0] ?? 'interposer'
   const tab = CLASSES.some(([c]) => c === params.get('class')) ? params.get('class') : busiest
   const estate = useEstate()
-  const findings = useFindings({ complete: true })
+  const findings = useFindingSummary()
   const graph = useGraph()
-  const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
+  const rows = serviceRows(estate.data, findings.data, graph.data, remediations.data)
   const row = (id) => rows.find((r) => r.id === id)
   const items = (remediations.data ?? []).filter((r) => r.class === tab)
   const count = (c) => (c === 'plan' ? rows.filter((r) => r.classes.includes('plan')).length : (remediations.data ?? []).filter((r) => r.class === c).length)
@@ -282,7 +287,7 @@ export default function Remediation() {
 
         {tab === 'plan' ? (
           <Node icon={ClipboardList} title="Plan items" aside="carried out by people" bodyClassName="p-3">
-            <PlanList findings={findings.all ?? []} rows={rows} />
+            <PlanList rows={rows} />
           </Node>
         ) : (
           <Loaded query={remediations} rows={3}>

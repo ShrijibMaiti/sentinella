@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { cryptoShare, primitiveState, riskCounts, serviceRows } from './estate.js'
+import { cryptoShare, primitiveState, serviceRows } from './estate.js'
 
 const estate = [
   {
@@ -11,11 +11,7 @@ const estate = [
     ],
   },
 ]
-const findings = [
-  { service_id: 'a', risk_level: 'medium', remediation_class: 'proxy' },
-  { service_id: 'a', risk_level: 'critical', remediation_class: 'proxy' },
-  { service_id: null, risk_level: null },
-]
+const findings = { services: [{ service_id: 'a', findings: 2, risk: 'critical', classes: ['proxy'] }] }
 const graph = {
   edges: [
     { to_service_id: 'a', group: 'X25519', last_seen: '2026-01-01T00:00:00Z' },
@@ -29,8 +25,8 @@ const remediations = [
 
 test('joins hosts, findings, the newest edge and the open remediation per service', () => {
   const [a, b] = serviceRows(estate, findings, graph, remediations)
-  expect(a).toMatchObject({ name: 'edge-01:443', risk: 'critical', classes: ['proxy'], group: 'X25519MLKEM768', lifecycle: 'hybrid' })
-  expect(b).toMatchObject({ name: 'edge-01:8443', risk: null, group: null, lifecycle: 'discovered', remediation: null })
+  expect(a).toMatchObject({ name: 'edge-01:443', risk: 'critical', classes: ['proxy'], findingCount: 2, group: 'X25519MLKEM768', lifecycle: 'hybrid' })
+  expect(b).toMatchObject({ name: 'edge-01:8443', risk: null, classes: [], findingCount: 0, group: null, lifecycle: 'discovered', remediation: null })
   expect(cryptoShare([a, b])).toEqual({ classical: 1, hybrid: 1, pqc: 0 })
 })
 
@@ -42,7 +38,7 @@ test('shows the weakest crypto a current client gets, and how many get it', () =
     // Before the migration, long gone.
     { to_service_id: 'a', group: 'secp384r1', sigalg: 'ecdsa_secp384r1_sha384', last_seen: '2026-01-01T00:00:00Z' },
   ]
-  const [a] = serviceRows(estate, [], { edges })
+  const [a] = serviceRows(estate, undefined, { edges })
   expect(a).toMatchObject({ group: 'X25519', groupClients: [1, 2], sigalg: 'ecdsa_secp384r1_sha384', sigalgClients: [1, 2] })
 })
 
@@ -59,5 +55,4 @@ test('tells classical, hybrid and post-quantum primitives apart', () => {
     'classical',
     null,
   ])
-  expect(riskCounts(findings)).toEqual({ critical: 1, high: 0, medium: 1, low: 0, unscored: 1 })
 })

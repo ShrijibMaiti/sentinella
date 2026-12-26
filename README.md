@@ -97,7 +97,7 @@ flowchart LR
 | Signed scope manifest (Ed25519 + ML-DSA-65) | ✅ Built and tested |
 | Control plane ↔ agent mTLS, post-quantum only | ✅ Built and tested |
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
-| Landing page | ✅ Built |
+| Landing page | ✅ Built. Its Request a scan form sends to the gateway, and admins read the requests in the console |
 | Gateway REST API and live stream | ✅ Runs inside the control plane; the stream carries real handshakes. Other routes read what the control plane stores in Postgres; findings come a page at a time, and coverage counts the hosts in scope seen in the last two hours. Operators sign in with Argon2id passwords, and sessions survive a restart |
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
 | CBOM (CycloneDX) export | 🚧 In development |
@@ -183,14 +183,16 @@ cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7
 
 ### 4. Move a service through its lifecycle
 
+With the control plane running, from the console or from a terminal:
+
 ```bash
 cargo run -p sentinella-control-plane --bin sentinella-remediate -- \
-  .dev/control-plane agent.dev.test 8443 discovered staged
+  .dev/control-plane agent.dev.test 8443 stage
 ```
 
-Repeat with the next pair of states (`staged hybrid` and so on), or name an earlier state as `<to>` to
-go back. Add `--non-downgradable` to refuse classical handshakes from then on. This tool talks to the
-agent directly, so its commands are not recorded on the ledger; the console's are.
+Then `promote` one state at a time, `rollback <state>` to go back, and `refuse-classical` or
+`allow-classical` once it serves hybrid. It takes the same path as the console: the control plane's
+worker carries the command out, and it is recorded on the ledger with `cli:<you>` as the actor.
 
 ### 5. Frontend
 
@@ -280,6 +282,11 @@ The eBPF probe only reads memory. It cannot change or block a connection.
   way, such as a container on the same Docker network, gets the service's own TLS. The Estate shows
   the weakest crypto any current client gets, and a service that refuses classical clients is
   flagged when one still gets through.
+- **Public routes are limited.** Each address may try to sign in 20 times in 15 minutes, each
+  account 10 times from anywhere, and each address may send 3 scan requests an hour, 100 a day in
+  all. Behind a reverse proxy on the same host, the address is the one it appends to
+  `X-Forwarded-For`; that header is ignored from anywhere else. Only admins read scan requests, and
+  a closed one is deleted 90 days after it was closed.
 - **No secrets in Git.** Keys for development and the testbed are generated locally and ignored.
 
 ## Documentation

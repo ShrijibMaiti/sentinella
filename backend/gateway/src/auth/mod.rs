@@ -14,6 +14,18 @@ use crate::auth::roles::Role;
 use crate::auth::token::AuthClaims;
 use crate::errors::ApiError;
 
+/// Only admins read scan requests, which hold the names and emails of the people who sent them.
+pub fn require_admin(claims: &AuthClaims) -> Result<(), (StatusCode, Json<ApiError>)> {
+    match claims.role {
+        Role::Admin => Ok(()),
+        _ => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "admin role required",
+        )),
+    }
+}
+
 /// Only operators and admins may perform remediation actions.
 pub fn require_operator(claims: &AuthClaims) -> Result<(), (StatusCode, Json<ApiError>)> {
     match claims.role {

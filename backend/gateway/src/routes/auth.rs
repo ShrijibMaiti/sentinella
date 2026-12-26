@@ -15,6 +15,7 @@ use crate::auth::revocation::RevocationStore;
 use crate::auth::roles::Role;
 use crate::auth::service::TokenService;
 use crate::errors::{ApiError, ApiJson};
+use crate::limits::{ClientAddr, Limits};
 use crate::AllowedOrigin;
 
 const REFRESH_COOKIE_NAME: &str = "sentinella_refresh";
@@ -52,7 +53,7 @@ fn refresh_cookie(value: String, max_age_seconds: i64) -> Cookie<'static> {
         .build()
 }
 
-fn check_origin(
+pub(crate) fn check_origin(
     headers: &HeaderMap,
     allowed_origin: &AllowedOrigin,
 ) -> Result<(), (StatusCode, Json<ApiError>)> {
@@ -77,11 +78,40 @@ fn store_unavailable() -> (StatusCode, Json<ApiError>) {
 }
 
 pub async fn login(
+    client: ClientAddr,
+    Extension(limits): Extension<Arc<Limits>>,
     Extension(credential_store): Extension<Arc<dyn CredentialStore>>,
     Extension(token_service): Extension<Arc<TokenService>>,
     Extension(refresh_token_store): Extension<Arc<dyn RefreshTokenStore>>,
     jar: CookieJar,
     ApiJson(body): ApiJson<LoginRequest>,
+) -> Result<impl IntoResponse, axum::response::Response> {
+    // Counted before the password is checked, so guessing costs the same whether it is right.
+    limits
+        .login_by_client
+        .check(&client.key())
+        .map_err(IntoResponse::into_response)?;
+    limits
+        .login_by_user
+        .check(&body.username.trim().to_lowercase())
+        .map_err(IntoResponse::into_response)?;
+    login_checked(
+        credential_store,
+        token_service,
+        refresh_token_store,
+        jar,
+        body,
+    )
+    .await
+    .map_err(IntoResponse::into_response)
+}
+
+async fn login_checked(
+    credential_store: Arc<dyn CredentialStore>,
+    token_service: Arc<TokenService>,
+    refresh_token_store: Arc<dyn RefreshTokenStore>,
+    jar: CookieJar,
+    body: LoginRequest,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
     let credentials = credential_store
         .authenticate(&body.username, &body.password)

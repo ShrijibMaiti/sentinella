@@ -1,4 +1,5 @@
-import { ArrowUpRight } from 'lucide-react'
+import { ArrowRight } from 'lucide-react'
+import { Link } from 'react-router'
 import { REQUEST_SCAN, Wordmark } from '../links.jsx'
 
 const ANCHORS = [
@@ -28,13 +29,13 @@ export default function TopBar() {
             </li>
           ))}
         </ul>
-        <a
-          href={REQUEST_SCAN}
+        <Link
+          to={REQUEST_SCAN}
           className="ml-auto inline-flex h-9 items-center gap-2 rounded-md border border-line bg-panel px-3.5 font-mono text-[13px] text-ink transition-colors hover:bg-well lg:ml-0"
         >
           Request a scan
-          <ArrowUpRight aria-hidden="true" className="size-3.5" />
-        </a>
+          <ArrowRight aria-hidden="true" className="size-3.5" />
+        </Link>
       </nav>
     </header>
   )

@@ -20,13 +20,22 @@ impl Config {
             let path = directory.join(name);
             std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        let key = PublicKey::from_bytes(read("scope.pub")?);
-        let key = key.map_err(|_| "scope.pub is not valid")?;
-        let signed = v1::SignedScope::decode(read("scope.signed")?.as_slice())?;
         Ok(Self {
-            scope: VerifiedScope::verify(signed.into(), &key)?,
+            scope: load_scope(directory)?,
             ca: Certificate::from_pem(read("ca.pem")?),
             identity: Identity::from_pem(read("cert.pem")?, read("key.pem")?),
         })
     }
+}
+
+/// Reads scope.signed and checks it against scope.pub.
+pub fn load_scope(directory: &Path) -> Result<VerifiedScope, Box<dyn std::error::Error>> {
+    let read = |name: &str| {
+        let path = directory.join(name);
+        std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let key = PublicKey::from_bytes(read("scope.pub")?);
+    let key = key.map_err(|_| "scope.pub is not valid")?;
+    let signed = v1::SignedScope::decode(read("scope.signed")?.as_slice())?;
+    Ok(VerifiedScope::verify(signed.into(), &key)?)
 }

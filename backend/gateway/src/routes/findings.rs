@@ -9,7 +9,7 @@ use sentinella_types::finding::Finding;
 
 use crate::auth::token::AuthClaims;
 use crate::errors::{ApiError, ApiPath};
-use crate::store::EstateStore;
+use crate::store::{EstateStore, FindingSummary};
 
 #[derive(Debug, Serialize)]
 pub struct FindingsPage {
@@ -49,6 +49,14 @@ pub async fn get_findings(
         next_cursor,
         total,
     }))
+}
+
+/// `GET /api/findings/summary` — findings counted per service and per risk level.
+pub async fn get_finding_summary(
+    _claims: AuthClaims,
+    Extension(store): Extension<Arc<dyn EstateStore>>,
+) -> Result<Json<FindingSummary>, (StatusCode, Json<ApiError>)> {
+    Ok(Json(store.finding_summary().await?))
 }
 
 /// `GET /api/findings/:id` — the `Finding` plus a risk rationale.

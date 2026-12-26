@@ -105,7 +105,8 @@ async fn main() {
             credential_store,
             estate_store,
         )
-        .layer(TraceLayer::new_for_http()),
+        .layer(TraceLayer::new_for_http())
+        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;

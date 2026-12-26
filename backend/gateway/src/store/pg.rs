@@ -13,7 +13,7 @@ use sentinella_types::finding::{Finding, HowFound};
 use sentinella_types::remediation::{PlanItem, Policy, Remediation};
 use sentinella_types::service::{GraphEdge, Host, Service};
 
-use super::{EstateStore, StoreError};
+use super::{EstateStore, FindingSummary, StoreError};
 use crate::fixtures::{EstateHost, FindingDetail};
 
 pub struct PgEstateStore {
@@ -180,6 +180,26 @@ impl EstateStore for PgEstateStore {
         Ok(count.unsigned_abs())
     }
 
+    async fn finding_summary(&self) -> Result<FindingSummary, StoreError> {
+        let query =
+            "SELECT service_id, risk_level, remediation_class, count(*) AS n FROM findings \
+                     GROUP BY service_id, risk_level, remediation_class";
+        let rows = sqlx::query(query).fetch_all(&self.pool).await?;
+        let groups = rows
+            .iter()
+            .map(|row| {
+                let n: i64 = row.try_get("n")?;
+                Ok((
+                    row.try_get("service_id")?,
+                    optional(row, "risk_level")?,
+                    optional(row, "remediation_class")?,
+                    n.unsigned_abs(),
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(FindingSummary::from_groups(groups))
+    }
+
     async fn finding_detail(&self, id: Uuid) -> Result<Option<FindingDetail>, StoreError> {
         let query = select_findings!("WHERE id = $1");
         let row = sqlx::query(query)
@@ -336,6 +356,28 @@ mod tests {
         let detail = store.finding_detail(rest[0].id).await.unwrap().unwrap();
         assert_eq!(detail.finding, rest[0]);
         assert_eq!(store.finding_detail(Uuid::nil()).await.unwrap(), None);
+
+        let summary = store.finding_summary().await.unwrap();
+        assert_eq!(summary.total, 2);
+        assert_eq!(
+            (
+                summary.by_risk["critical"],
+                summary.by_risk["unscored"],
+                summary.by_risk["low"]
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            summary.services.len(),
+            1,
+            "a finding with no service counts only in the totals"
+        );
+        let service = &summary.services[0];
+        assert_eq!(
+            (service.service_id, service.findings, service.risk),
+            (SERVICE, 1, Some(RiskLevel::Critical))
+        );
+        assert_eq!(service.classes, [RemediationClass::Proxy]);
 
         let remediations = store.remediations().await.unwrap();
         assert_eq!(remediations.len(), 1, "closed ones are left out");

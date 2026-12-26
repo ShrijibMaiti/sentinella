@@ -1,6 +1,5 @@
 export const REPO = 'https://github.com/ShrijibMaiti/sentinella'
-// shortcut: scan requests go to GitHub issues until the backend has a request flow.
-export const REQUEST_SCAN = `${REPO}/issues/new`
+export const REQUEST_SCAN = '/request-scan'
 
 export function GitHubMark({ className = 'size-4' }) {
   return (

@@ -7,6 +7,7 @@ const page = (load) => async () => ({ Component: (await load()).default })
 const router = createBrowserRouter([
   { path: '/', element: <Landing /> },
   { path: '/login', lazy: page(() => import('./pages/Login.jsx')) },
+  { path: '/request-scan', lazy: page(() => import('./pages/RequestScan.jsx')) },
   {
     path: '/app',
     lazy: page(() => import('./console/ConsoleApp.jsx')),
@@ -16,6 +17,7 @@ const router = createBrowserRouter([
       { path: 'inventory', lazy: page(() => import('./console/pages/Inventory.jsx')) },
       { path: 'remediation', lazy: page(() => import('./console/pages/Remediation.jsx')) },
       { path: 'ledger', lazy: page(() => import('./console/pages/Ledger.jsx')) },
+      { path: 'requests', lazy: page(() => import('./console/pages/Requests.jsx')) },
       { path: '*', element: <Navigate to="/app" replace /> },
     ],
   },

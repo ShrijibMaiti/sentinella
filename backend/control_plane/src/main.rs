@@ -147,6 +147,45 @@ async fn main() -> Result<(), Box<dyn Error>> {
         shutdown_rx.clone(),
     ));
 
+    // A newly signed scope takes effect without a restart; agents fetch it with their heartbeat.
+    tokio::spawn({
+        let (authorizer, store, directory) = (
+            authorizer.clone(),
+            store.clone(),
+            std::path::PathBuf::from(dir),
+        );
+        async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut refused = None;
+            loop {
+                every.tick().await;
+                match authorizer.reload(&directory) {
+                    Ok(None) => refused = None,
+                    Ok(Some(scope)) => {
+                        refused = None;
+                        let manifest = scope.manifest();
+                        match store.seed_from_manifest(manifest).await {
+                            Ok(()) => info!(
+                                version = manifest.version,
+                                hosts = manifest.hosts.len(),
+                                "new scope in effect"
+                            ),
+                            Err(error) => {
+                                warn!(%error, "new scope in effect, but its hosts are not stored")
+                            }
+                        }
+                    }
+                    // Said once, not every 15 seconds while the file stays as it is.
+                    Err(error) if refused.as_ref() != Some(&error) => {
+                        warn!(%error, "scope.signed not taken");
+                        refused = Some(error);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    });
+
     // Sign-in rows that can no longer matter go, hourly.
     tokio::spawn({
         let pool = pool.clone();
@@ -155,9 +194,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             loop {
                 hourly.tick().await;
                 match gateway::auth::prune::prune(&pool).await {
-                    Ok((0, 0)) => {}
-                    Ok((families, tokens)) => {
-                        info!(families, tokens, "deleted expired sign-in rows")
+                    Ok((0, 0, 0)) => {}
+                    Ok((families, tokens, requests)) => {
+                        info!(
+                            families,
+                            tokens, requests, "deleted rows that no longer matter"
+                        )
                     }
                     Err(error) => warn!(%error, "cannot delete expired sign-in rows"),
                 }
@@ -210,6 +252,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ledger_store: ledger,
         handshake_monitor: monitor,
         remediator: Arc::new(TemporalRemediator::new(temporal, store.clone())),
+        scan_requests: Arc::new(gateway::scan_requests::PgScanRequestStore::new(
+            pool.clone(),
+        )),
     })
     .layer(TraceLayer::new_for_http());
 
@@ -231,6 +276,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     servers.spawn(async move {
         let mut shutdown = shutdown_rx;
+        // The client's address, for the limits on signing in and on scan requests.
+        let console = console.into_make_service_with_connect_info::<std::net::SocketAddr>();
         axum::serve(console_listener, console)
             .with_graceful_shutdown(async move {
                 let _ = shutdown.changed().await;

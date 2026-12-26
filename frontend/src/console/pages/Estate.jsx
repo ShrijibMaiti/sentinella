@@ -3,7 +3,7 @@ import { METHOD_LABEL, RISKS, STATE_LABEL, primitiveState, serviceRows } from '.
 import { ago } from '../../lib/format.js'
 import { NODE_H, NODE_W, layout } from '../../lib/graphLayout.js'
 import { CoverageBars } from '../charts.jsx'
-import { useCoverage, useEstate, useFindings, useGraph, useRemediations } from '../data.js'
+import { useCoverage, useEstate, useFindingSummary, useGraph, useRemediations } from '../data.js'
 import { Chip, Empty, Loaded, Node, PageHead, StateChip } from '../ui.jsx'
 
 const GAP_REASON = { never_seen: 'never seen by any method', stale_scan: 'nothing new for two hours' }
@@ -219,10 +219,10 @@ function DependencyGraph({ graph, rows }) {
 
 export default function Estate() {
   const estate = useEstate()
-  const findings = useFindings({ complete: true })
+  const findings = useFindingSummary()
   const graph = useGraph()
   const remediations = useRemediations()
-  const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
+  const rows = serviceRows(estate.data, findings.data, graph.data, remediations.data)
   const fqdn = Object.fromEntries((estate.data ?? []).map((h) => [h.id, h.fqdn]))
   const hosts = estate.data ?? []
   const newest = hosts.map((h) => h.last_seen).filter(Boolean).sort().at(-1)

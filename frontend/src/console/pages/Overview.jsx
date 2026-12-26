@@ -1,9 +1,9 @@
 import { Activity, BookLock, GitPullRequestArrow } from 'lucide-react'
 import { Link } from 'react-router'
-import { LIFECYCLE, RISKS, STATE_LABEL, cryptoShare, cryptoState, riskCounts, serviceRows } from '../../lib/estate.js'
+import { LIFECYCLE, RISKS, STATE_LABEL, cryptoShare, cryptoState, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
 import { HandshakeChart, ShareBar } from '../charts.jsx'
-import { useCoverage, useEstate, useFindings, useGraph, useLedger, useRemediations } from '../data.js'
+import { useCoverage, useEstate, useFindingSummary, useGraph, useLedger, useRemediations } from '../data.js'
 import { useHandshakes, useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, Skeleton, StateChip, Well } from '../ui.jsx'
 
@@ -28,11 +28,10 @@ const Figure = ({ children }) => <p className="font-mono text-2xl font-medium tr
 function StateStrip() {
   const coverage = useCoverage()
   const estate = useEstate()
-  const findings = useFindings({ complete: true })
+  const findings = useFindingSummary()
   const graph = useGraph()
   const remediations = useRemediations()
-  const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
-  const risks = riskCounts(findings.all ?? [])
+  const rows = serviceRows(estate.data, findings.data, graph.data, remediations.data)
   const open = (remediations.data ?? []).filter((r) => !r.closed_at)
 
   return (
@@ -52,13 +51,13 @@ function StateStrip() {
       </Cell>
       <Cell label="Findings by risk" to="/app/inventory">
         <Loaded query={findings} rows={2}>
-          {() => (
+          {(summary) => (
             <>
-              <Figure>{findings.total}</Figure>
+              <Figure>{summary.total}</Figure>
               <p className="flex flex-wrap gap-x-3 font-mono text-[11px] text-muted">
                 {[...RISKS, 'unscored'].map((r) => (
                   <span key={r}>
-                    <span className="text-ink tabular-nums">{risks[r]}</span> {r}
+                    <span className="text-ink tabular-nums">{summary.by_risk[r]}</span> {r}
                   </span>
                 ))}
               </p>

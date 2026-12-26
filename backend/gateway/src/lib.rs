@@ -20,8 +20,10 @@ pub mod auth;
 pub mod errors;
 pub mod fixtures;
 pub mod ledger_store;
+pub mod limits;
 pub mod monitor;
 pub mod remediator;
+pub mod scan_requests;
 pub mod sse;
 pub mod store;
 
@@ -60,6 +62,7 @@ pub struct RouterConfig {
     pub ledger_store: Arc<dyn LedgerStore>,
     pub handshake_monitor: Arc<monitor::HandshakeMonitor>,
     pub remediator: Arc<dyn Remediator>,
+    pub scan_requests: Arc<dyn scan_requests::ScanRequestStore>,
 }
 
 /// Builds the gateway router with no ledger and no migration events, as the standalone gateway
@@ -87,6 +90,7 @@ pub fn router(
         ledger_store: Arc::new(crate::ledger_store::NoLedger),
         handshake_monitor: Arc::new(monitor::HandshakeMonitor::new()),
         remediator: Arc::new(NoRemediator),
+        scan_requests: Arc::new(scan_requests::InMemoryScanRequestStore::default()),
     })
 }
 
@@ -104,6 +108,7 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         ledger_store,
         handshake_monitor,
         remediator,
+        scan_requests,
     } = config;
 
     handshake_monitor.start(handshakes.subscribe());
@@ -117,6 +122,10 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         .route("/api/estate/graph", get(routes::estate::get_estate_graph))
         // Findings
         .route("/api/findings", get(routes::findings::get_findings))
+        .route(
+            "/api/findings/summary",
+            get(routes::findings::get_finding_summary),
+        )
         .route(
             "/api/findings/{id}",
             get(routes::findings::get_finding_by_id),
@@ -160,6 +169,15 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         .route("/api/auth/login", post(routes::auth::login))
         .route("/api/auth/refresh", post(routes::auth::refresh))
         .route("/api/auth/logout", post(routes::auth::logout))
+        // Scan requests: anyone may send one, admins read them.
+        .route(
+            "/api/scan-requests",
+            post(scan_requests::create).get(scan_requests::list),
+        )
+        .route(
+            "/api/scan-requests/{id}/status",
+            post(scan_requests::set_status),
+        )
         // Health and SSE
         .route("/api/health", get(routes::health::health_check))
         .route("/api/stream", get(sse::event_stream))
@@ -176,6 +194,8 @@ pub fn router_with_ledger(config: RouterConfig) -> Router {
         .layer(Extension(ledger_store))
         .layer(Extension(handshake_monitor))
         .layer(Extension(remediator))
+        .layer(Extension(scan_requests))
+        .layer(Extension(Arc::new(limits::Limits::default())))
 }
 
 /// Compatibility wrapper for callers using the monitor-oriented builder name.
@@ -389,6 +409,7 @@ mod tests {
             (Method::GET, "/api/estate/graph"),
             (Method::GET, "/api/findings"),
             (Method::GET, "/api/plan-items"),
+            (Method::GET, "/api/findings/summary"),
             (Method::GET, "/api/remediations"),
             (Method::GET, "/api/ledger"),
             (Method::GET, "/api/ledger/public-key"),
@@ -570,6 +591,193 @@ mod tests {
         assert!(set_cookie.contains("Secure"));
         assert!(set_cookie.contains("SameSite=Strict"));
         assert!(set_cookie.contains("Path=/api/auth"));
+    }
+
+    fn app() -> axum::Router {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+        router(
+            tx,
+            test_token_service(),
+            test_revocation_store(),
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+    }
+
+    fn from_client(method: Method, uri: &str, client: &str, body: &str) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("origin", "http://127.0.0.1:3000")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                client.parse().unwrap(),
+            ));
+        request
+    }
+
+    const SCAN_REQUEST: &str = r#"{"name":"Ada","email":"ada@example.org","organisation":"Example",
+        "estate":"Two web servers","authorised":true}"#;
+
+    #[tokio::test]
+    async fn anyone_may_ask_for_a_scan_a_few_times_an_hour_and_only_admins_read_them() {
+        let app = app();
+        let send = |client: &str, body: &str| {
+            app.clone().oneshot(from_client(
+                Method::POST,
+                "/api/scan-requests",
+                client,
+                body,
+            ))
+        };
+        for _ in 0..3 {
+            let response = send("198.51.100.7:4000", SCAN_REQUEST).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+        let refused = send("198.51.100.7:4001", SCAN_REQUEST).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().contains_key("retry-after"));
+        let other = send(
+            "198.51.100.8:4000",
+            r#"{"name":"","email":"x","organisation":"o","estate":"e","authorised":true}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            other.status(),
+            StatusCode::BAD_REQUEST,
+            "another address is counted apart"
+        );
+
+        let mut foreign = from_client(
+            Method::POST,
+            "/api/scan-requests",
+            "198.51.100.9:1",
+            SCAN_REQUEST,
+        );
+        foreign
+            .headers_mut()
+            .insert("origin", "http://evil.example.com".parse().unwrap());
+        assert_eq!(
+            app.clone().oneshot(foreign).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let list = |token: String| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri("/api/scan-requests")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            list(viewer_token()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let (admin, _) = test_token_service()
+            .issue("test-admin", &crate::auth::roles::Role::Admin)
+            .unwrap();
+        let response = list(admin.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["status"], "new");
+
+        let id = items[0]["id"].as_str().unwrap();
+        let mut change = from_client(
+            Method::POST,
+            &format!("/api/scan-requests/{id}/status"),
+            "127.0.0.1:1",
+            r#"{"status":"contacted"}"#,
+        );
+        change
+            .headers_mut()
+            .insert("authorization", format!("Bearer {admin}").parse().unwrap());
+        let changed = app.clone().oneshot(change).await.unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(changed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let changed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(changed["status"], "contacted");
+        assert_eq!(changed["updated_by"], "test-admin");
+    }
+
+    #[tokio::test]
+    async fn a_bot_filling_the_hidden_field_is_answered_but_not_kept() {
+        let app = app();
+        let bot =
+            SCAN_REQUEST.replace(r#""authorised":true"#, r#""authorised":true,"website":"x""#);
+        let response = app
+            .clone()
+            .oneshot(from_client(
+                Method::POST,
+                "/api/scan-requests",
+                "198.51.100.7:1",
+                &bot,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], br#"{"id":null}"#);
+    }
+
+    #[tokio::test]
+    async fn guessing_one_account_is_stopped_from_any_number_of_addresses() {
+        let app = app();
+        let guess = r#"{"username":"viewer","password":"wrong"}"#;
+        for i in 0..10 {
+            let client = format!("203.0.113.{i}:1");
+            let response = app
+                .clone()
+                .oneshot(from_client(Method::POST, "/api/auth/login", &client, guess))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        // Even the right password waits now: the count comes before the check.
+        let right = r#"{"username":" Viewer ","password":"viewer-dev-pw"}"#;
+        let response = app
+            .clone()
+            .oneshot(from_client(
+                Method::POST,
+                "/api/auth/login",
+                "203.0.113.50:1",
+                right,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let other = r#"{"username":"operator","password":"wrong"}"#;
+        let response = app
+            .oneshot(from_client(
+                Method::POST,
+                "/api/auth/login",
+                "203.0.113.50:1",
+                other,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "other accounts are unaffected"
+        );
     }
 
     #[tokio::test]
@@ -1039,6 +1247,7 @@ mod tests {
                 ledger_store: Arc::new(crate::ledger_store::NoLedger),
                 handshake_monitor: Arc::new(crate::monitor::HandshakeMonitor::new()),
                 remediator,
+                scan_requests: Arc::new(crate::scan_requests::InMemoryScanRequestStore::default()),
             })
         };
         let (sneha, _) = test_token_service()
