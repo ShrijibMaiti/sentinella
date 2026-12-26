@@ -9,7 +9,7 @@
 //! algorithm exactly — do not reorder it to "look cleaner" without updating the frontend too.
 
 use crate::ledger::merkle::{
-    largest_power_of_two_less_than, leaf_hash, node_hash, subtree_hash, Hash, MerkleTree,
+    largest_power_of_two_less_than, leaf_hash, node_hash, Hash, MerkleTree,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,39 +28,33 @@ impl MerkleTree {
     /// `tree_size`. `None` if the index or size is out of range, or the index falls at or
     /// beyond `tree_size` (a leaf cannot be proven against a tree head signed before it existed).
     pub fn prove(&self, leaf_index: usize, tree_size: usize) -> Option<InclusionProof> {
-        if tree_size == 0 || tree_size > self.leaves().len() || leaf_index >= tree_size {
+        if tree_size == 0 || tree_size > self.len() || leaf_index >= tree_size {
             return None;
         }
-        let audit_path = audit_path(self.leaves(), leaf_index, tree_size);
         Some(InclusionProof {
             leaf_index,
             tree_size,
-            audit_path,
+            audit_path: self.path_within(0, tree_size, leaf_index),
         })
     }
-}
 
-/// RFC 6962's `PATH(m, D[n])` algorithm: recursively splits the leaf range at the same power-
-/// of-two boundary `subtree_hash` uses, and collects the sibling subtree's hash at each level
-/// the target leaf's side does not cover alone.
-fn audit_path(leaves: &[Hash], leaf_index: usize, tree_size: usize) -> Vec<Hash> {
-    let range = &leaves[..tree_size];
-    path_within(range, leaf_index)
-}
-
-fn path_within(range: &[Hash], leaf_index: usize) -> Vec<Hash> {
-    if range.len() == 1 {
-        return Vec::new();
-    }
-    let split = largest_power_of_two_less_than(range.len());
-    if leaf_index < split {
-        let mut path = path_within(&range[..split], leaf_index);
-        path.push(subtree_hash(&range[split..]));
-        path
-    } else {
-        let mut path = path_within(&range[split..], leaf_index - split);
-        path.push(subtree_hash(&range[..split]));
-        path
+    /// RFC 6962's `PATH(m, D[n])` algorithm over leaves `start .. start + len`: recursively
+    /// splits the range at the same power-of-two boundary `MTH` uses, and collects the sibling
+    /// subtree's hash at each level the target leaf's side does not cover alone.
+    fn path_within(&self, start: usize, len: usize, leaf_index: usize) -> Vec<Hash> {
+        if len == 1 {
+            return Vec::new();
+        }
+        let split = largest_power_of_two_less_than(len);
+        if leaf_index < split {
+            let mut path = self.path_within(start, split, leaf_index);
+            path.push(self.range_hash(start + split, len - split));
+            path
+        } else {
+            let mut path = self.path_within(start + split, len - split, leaf_index - split);
+            path.push(self.range_hash(start, split));
+            path
+        }
     }
 }
 

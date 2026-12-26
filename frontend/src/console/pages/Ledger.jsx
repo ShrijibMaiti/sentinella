@@ -1,9 +1,8 @@
 import { BadgeCheck, BookLock, HeartPulse, ShieldX } from 'lucide-react'
 import { STATE_LABEL, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
-import { summarize } from '../../lib/handshakes.js'
 import { useEstate, useHealth, useLedger, useLedgerKey, useVerifiedEntry } from '../data.js'
-import { useLive } from '../liveContext.js'
+import { useHandshakes, useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, QueryError, Skeleton, Well } from '../ui.jsx'
 
 const STREAM = { live: 'connected', connecting: 'connecting', reconnecting: 'reconnecting', paused: 'paused by you', 'signed-out': 'signed out' }
@@ -22,12 +21,10 @@ function Term({ term, children }) {
 function HealthPanel() {
   const health = useHealth()
   const estate = useEstate()
-  const { events, status, lastEventAt } = useLive()
-  const s = summarize(events)
+  const { status } = useLive()
+  const s = useHandshakes()
   const names = Object.fromEntries(serviceRows(estate.data).map((r) => [r.id, r.name]))
-  const byService = Object.entries(Object.groupBy(events, (e) => e.service_id))
-    .map(([id, list]) => ({ id, ...summarize(list), last: list.at(-1).at }))
-    .sort((a, b) => b.total - a.total)
+  const byService = s.services
 
   return (
     <Node icon={HeartPulse} title="Health" aside="handshakes over the last 5 minutes" bodyClassName="space-y-4 p-4">
@@ -45,7 +42,7 @@ function HealthPanel() {
           </>
         )}
         <Term term="Live stream">{STREAM[status]}</Term>
-        <Term term="Last handshake">{lastEventAt ? ago(lastEventAt) : 'none in 5 min'}</Term>
+        <Term term="Last handshake">{s.last ? ago(s.last) : 'none in 5 min'}</Term>
         <Term term="Succeeded">{percent(s.successRate)}</Term>
         <Term term="Latency p50 / p95">
           {latency(s.p50)} / {latency(s.p95)}
@@ -54,6 +51,7 @@ function HealthPanel() {
         <Term term="Failed: client · service">
           {s.failures.client} · {s.failures.service}
         </Term>
+        <Term term="Counted">{s.complete ? 'every handshake' : `not all: ${s.dropped} lost since the gateway started`}</Term>
       </dl>
       {byService.length ? (
         <div className="scroll-table">
@@ -74,7 +72,7 @@ function HealthPanel() {
                   <th scope="row" className="px-3 py-2 text-left font-normal text-ink">{names[row.id] ?? row.id}</th>
                   <td className="px-3 py-2 text-ink tabular-nums">{row.total}</td>
                   <td className="px-3 py-2 text-ink tabular-nums">{percent(row.successRate)}</td>
-                  <td className="px-3 py-2 text-ink tabular-nums">{percent(row.total ? row.counts.hybrid / row.total : null)}</td>
+                  <td className="px-3 py-2 text-ink tabular-nums">{percent(row.hybridShare)}</td>
                   <td className="px-3 py-2 text-ink tabular-nums">{latency(row.p95)}</td>
                   <td className="px-3 py-2 text-muted">{ago(row.last)}</td>
                 </tr>

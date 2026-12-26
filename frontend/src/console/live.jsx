@@ -1,11 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { openStream } from '../api/stream.js'
+import { useHealth } from './data.js'
 import { Live } from './liveContext.js'
 
-const WINDOW = 300_000
-// shortcut: keeps at most this many events in memory; past it the oldest go first, so a rate
-// above ~65/s shortens the 5-minute window. Server-side rollups when estates get that busy.
+// The gateway counts every handshake; these are only the ones its last read has not, which it
+// reads again every five seconds. Past this many, more wait for that read instead.
 const CAP = 20_000
 
 export function LiveProvider({ children }) {
@@ -14,6 +14,11 @@ export function LiveProvider({ children }) {
   const [snapshot, setSnapshot] = useState(() => ({ events: [], now: Date.now() }))
   const [status, setStatus] = useState('connecting')
   const [paused, setPaused] = useState(false)
+  const checkedAt = useHealth().data?.checked_at
+  const since = useRef(-Infinity)
+  useEffect(() => {
+    since.current = checkedAt ? Date.parse(checkedAt) : -Infinity
+  }, [checkedAt])
 
   useEffect(() => {
     if (paused) return
@@ -24,12 +29,12 @@ export function LiveProvider({ children }) {
       onMessage: ({ event, data }) => {
         if (event === 'migration.state_changed') return queryClient.invalidateQueries({ queryKey: ['/api/remediations'] })
         if (event !== 'handshake.completed') return
+        if (buffer.current.length >= CAP) return
         try {
           buffer.current.push(JSON.parse(data))
         } catch {
           // A malformed event is dropped; the next one still counts.
         }
-        if (buffer.current.length > CAP) buffer.current.splice(0, buffer.current.length - CAP)
       },
     })
   }, [paused, queryClient])
@@ -38,7 +43,7 @@ export function LiveProvider({ children }) {
   useEffect(() => {
     const tick = setInterval(() => {
       const now = Date.now()
-      const kept = buffer.current.filter((e) => now - Date.parse(e.at) < WINDOW)
+      const kept = buffer.current.filter((e) => Date.parse(e.at) > since.current)
       buffer.current = kept
       setSnapshot({ events: kept.slice(), now })
     }, 1000)
@@ -49,6 +54,5 @@ export function LiveProvider({ children }) {
     setPaused(next)
     setStatus(next ? 'paused' : 'connecting')
   }
-  const lastEventAt = snapshot.events.at(-1)?.at ?? null
-  return <Live value={{ ...snapshot, status, paused, setPaused: setPausedAndStatus, lastEventAt }}>{children}</Live>
+  return <Live value={{ ...snapshot, status, paused, setPaused: setPausedAndStatus }}>{children}</Live>
 }
