@@ -9,7 +9,7 @@ export function GitHubMark({ className = 'size-4' }) {
   )
 }
 
-export function Wordmark() {
+export function Wordmark({ nameClassName = '' }) {
   return (
     <span className="inline-flex items-center gap-2.5 font-mono text-[15px] font-semibold tracking-tight text-ink">
       <svg viewBox="0 0 32 32" aria-hidden="true" className="size-7">
@@ -17,7 +17,7 @@ export function Wordmark() {
         <path d="M22 10.4A8 8 0 1 0 24 16" fill="none" stroke="#0a0a0a" strokeWidth="2.8" strokeLinecap="round" />
         <circle cx="16" cy="16" r="2.9" fill="#0a0a0a" />
       </svg>
-      Sentinella
+      <span className={nameClassName}>Sentinella</span>
     </span>
   )
 }
