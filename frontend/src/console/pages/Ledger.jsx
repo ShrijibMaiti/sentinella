@@ -3,7 +3,7 @@ import { STATE_LABEL, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
 import { summarize } from '../../lib/handshakes.js'
 import { useEstate, useHealth, useLedger, useLedgerKey, useVerifiedEntry } from '../data.js'
-import { useLive } from '../live.jsx'
+import { useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, QueryError, Skeleton, Well } from '../ui.jsx'
 
 const STREAM = { live: 'connected', connecting: 'connecting', reconnecting: 'reconnecting', paused: 'paused by you', 'signed-out': 'signed out' }

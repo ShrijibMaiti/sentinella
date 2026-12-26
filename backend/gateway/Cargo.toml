@@ -26,8 +26,8 @@ sentinella-telemetry = { path = "../shared/telemetry" }
 tracing = "0.1.45"
 tower-http = { version = "0.7.1", features = ["trace"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "macros", "migrate"] }
-argon2 = "0.5.3"
-rand = "0.8.8"
+# std brings OsRng, for salts.
+argon2 = { version = "0.5.3", features = ["std"] }
 async-trait = "0.1.92"
 
 [dev-dependencies]

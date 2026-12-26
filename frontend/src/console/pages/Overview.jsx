@@ -5,7 +5,7 @@ import { ago, latency, percent } from '../../lib/format.js'
 import { summarize } from '../../lib/handshakes.js'
 import { HandshakeChart, ShareBar } from '../charts.jsx'
 import { useCoverage, useEstate, useFindings, useGraph, useLedger, useRemediations } from '../data.js'
-import { useLive } from '../live.jsx'
+import { useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, Skeleton, StateChip, Well } from '../ui.jsx'
 
 function Cell({ label, to, children }) {

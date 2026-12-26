@@ -4,7 +4,7 @@ import { NavLink, useNavigate } from 'react-router'
 import { logout } from '../api/client.js'
 import { Wordmark } from '../links.jsx'
 import { useSession } from './data.js'
-import { useLive } from './live.jsx'
+import { useLive } from './liveContext.js'
 
 const TABS = [
   ['Overview', '/app', true],
