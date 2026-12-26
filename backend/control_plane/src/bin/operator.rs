@@ -17,6 +17,7 @@ const MIN_PASSWORD: usize = 12;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    gateway::dotenv::load()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [username, role] = args.as_slice() else {
         return Err(USAGE.into());

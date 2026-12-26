@@ -98,6 +98,23 @@ async def serve():
 asyncio.run(serve())
 ";
 
+/// Leaves the handshake to its first read, as servers that call SSL_set_accept_state and then
+/// SSL_read may.
+const LAZY_SERVER: &str = "
+import socket, ssl, sys
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain('a.crt', 'a.key')
+context.set_ecdh_curve('X25519')
+listener = socket.create_server(('127.0.0.1', int(sys.argv[1])))
+while True:
+    connection, _ = listener.accept()
+    try:
+        tls = context.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+        tls.recv(1)
+        tls.close()
+    except OSError: pass
+";
+
 /// Starts a server with the shim and no policy. Returns the file that the shim follows.
 fn start(source: &str, ports: &[u16], directory: &Path) -> (Server, File) {
     let file = |name: &str| directory.join(name);
@@ -174,6 +191,39 @@ fn reports_each_handshake_that_it_has_a_policy_for() {
             (port, x25519, Outcome::Succeeded),
             (port, x25519, Outcome::Succeeded),
             (port, None, Outcome::Refused),
+        ]
+    );
+}
+
+#[test]
+fn reports_a_handshake_that_a_read_finishes() {
+    let directory = tempfile::tempdir().unwrap();
+    let reports = directory.path().join("events");
+    std::fs::write(&reports, [0; events::LEN]).unwrap();
+    let port = free_port();
+    let (_server, policies) = start(LAZY_SERVER, &[port], directory.path());
+    let mut events = Events::new(&File::open(&reports).unwrap()).unwrap();
+
+    policies
+        .write_all_at(&[policy_byte(Some(Policy::Require))], port.into())
+        .unwrap();
+    assert_eq!(group(port, MODERN), HYBRID);
+    assert_eq!(group(port, CLASSICAL), None);
+
+    let (mut seen, started) = (vec![], Instant::now());
+    while seen.len() < 2 && started.elapsed() < Duration::from_secs(10) {
+        let (more, lost) = events.read();
+        assert_eq!(lost, 0);
+        seen.extend(more);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let seen: Vec<_> = seen.iter().map(|s| (s.port, s.group, s.outcome)).collect();
+    let hybrid = Some(NamedGroup::X25519MLKEM768);
+    assert_eq!(
+        seen,
+        [
+            (port, hybrid, Outcome::Succeeded),
+            (port, None, Outcome::Refused)
         ]
     );
 }

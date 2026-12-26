@@ -1,4 +1,8 @@
 target/
+# Local settings. Only the examples are committed.
+.env
+.env.*
+!.env.example
 .dev/
 graphify-out/
 

@@ -221,13 +221,13 @@ impl PgStore {
             Some(id) => self.load_service(id).await?,
             None => None,
         };
-        let (risk_level, _reason) = scorer::risk_level(&f);
+        let (risk_level, rationale) = scorer::risk_level(&f);
         let remediation_class = RemediationClass::for_finding(&f, service.as_ref());
 
         sqlx::query!(
             r#"
-            INSERT INTO findings (id, host_id, service_id, primitive, parameter, usage, location, how_found, risk_level, remediation_class, last_seen)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+            INSERT INTO findings (id, host_id, service_id, primitive, parameter, usage, location, how_found, risk_level, risk_rationale, remediation_class, last_seen)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
             ON CONFLICT (id) DO UPDATE SET
                 host_id = EXCLUDED.host_id,
                 service_id = EXCLUDED.service_id,
@@ -237,6 +237,7 @@ impl PgStore {
                 location = EXCLUDED.location,
                 how_found = EXCLUDED.how_found,
                 risk_level = EXCLUDED.risk_level,
+                risk_rationale = EXCLUDED.risk_rationale,
                 remediation_class = EXCLUDED.remediation_class,
                 last_seen = now()
             "#,
@@ -249,6 +250,7 @@ impl PgStore {
             f.location,
             f.how_found.as_str(),
             risk_level.as_str(),
+            rationale,
             remediation_class.map(RemediationClass::as_str),
         )
         .execute(&self.pool)
@@ -320,14 +322,16 @@ impl PgStore {
         }))
     }
 
-    /// Scores every stored finding that has never been scored. Safe to run repeatedly;
-    /// a finding scored by `record_finding` at write time is left alone.
+    /// Scores every stored finding that has never been scored, and gives those scored before the
+    /// scorer's reason was kept their reason. Safe to run repeatedly; a finding scored by
+    /// `record_finding` at write time is left alone.
     pub async fn backfill_scores(&self) -> Result<u64, Error> {
         let rows = sqlx::query!(
             r#"
-            SELECT id, host_id, service_id, primitive, parameter, usage, location, how_found
+            SELECT id, host_id, service_id, primitive, parameter, usage, location, how_found,
+                   risk_level IS NOT NULL AND remediation_class IS NOT NULL AS "scored!"
             FROM findings
-            WHERE risk_level IS NULL OR remediation_class IS NULL
+            WHERE risk_level IS NULL OR remediation_class IS NULL OR risk_rationale IS NULL
             "#
         )
         .fetch_all(&self.pool)
@@ -347,16 +351,30 @@ impl PgStore {
                 risk_level: None,
                 remediation_class: None,
             };
+            let (risk_level, rationale) = scorer::risk_level(&finding);
+            // Only the reason is missing: its work was opened, and may be closed by now.
+            if row.scored {
+                sqlx::query!(
+                    "UPDATE findings SET risk_rationale = $1 WHERE id = $2",
+                    rationale,
+                    finding.id,
+                )
+                .execute(&self.pool)
+                .await?;
+                scored += 1;
+                continue;
+            }
             let service = match finding.service_id {
                 Some(id) => self.load_service(id).await?,
                 None => None,
             };
-            let (risk_level, _reason) = scorer::risk_level(&finding);
             let remediation_class = RemediationClass::for_finding(&finding, service.as_ref());
 
             sqlx::query!(
-                "UPDATE findings SET risk_level = $1, remediation_class = $2 WHERE id = $3",
+                "UPDATE findings SET risk_level = $1, risk_rationale = $2, remediation_class = $3 \
+                 WHERE id = $4",
                 risk_level.as_str(),
+                rationale,
                 remediation_class.map(RemediationClass::as_str),
                 finding.id,
             )
@@ -624,7 +642,7 @@ mod tests {
         store.record(Discovery::Finding(finding)).await.unwrap();
 
         let row = sqlx::query!(
-            "SELECT risk_level, remediation_class FROM findings WHERE id = $1",
+            "SELECT risk_level, risk_rationale, remediation_class FROM findings WHERE id = $1",
             id
         )
         .fetch_one(&pool)
@@ -635,6 +653,10 @@ mod tests {
             row.risk_level.as_deref(),
             Some("critical"),
             "short RSA signature on a service must be scored, not left null"
+        );
+        assert_eq!(
+            row.risk_rationale.as_deref(),
+            Some("too short to be safe today, quantum computer or not")
         );
         assert!(
             row.remediation_class.is_some(),
@@ -895,5 +917,83 @@ mod tests {
         .await
         .unwrap();
         assert!(open(modern.id).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn backfill_gives_old_findings_their_reason_without_reopening_work(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        setup(&pool, host_id).await;
+        let service = Uuid::new_v4();
+        let run = |sql: &'static str, ids: [Uuid; 2]| {
+            let pool = pool.clone();
+            async move {
+                let query = sqlx::query(sql).bind(ids[0]).bind(ids[1]);
+                query.execute(&pool).await.unwrap();
+            }
+        };
+        run(
+            "INSERT INTO services (id, host_id, port, proto, link_type, key_in_hardware) \
+             VALUES ($1, $2, 443, 'tcp', 'dynamic', false)",
+            [service, host_id],
+        )
+        .await;
+        let (scored, unscored) = (Uuid::new_v4(), Uuid::new_v4());
+        // Scored before reasons were kept, and its service's remediation has since finished.
+        run(
+            "INSERT INTO findings (id, host_id, service_id, primitive, usage, location, how_found, \
+             risk_level, remediation_class, last_seen) SELECT $1, host_id, id, 'x25519', \
+             'key_exchange', 'svc.test:443', 'active_probe', 'critical', 'proxy', now() \
+             FROM services WHERE id = $2",
+            [scored, service],
+        )
+        .await;
+        run(
+            "INSERT INTO remediations (service_id, class, state, closed_at) \
+             SELECT $1, 'proxy', 'pqc_preferred', now() WHERE $2 IS NOT NULL",
+            [service, service],
+        )
+        .await;
+        run(
+            "INSERT INTO findings (id, host_id, primitive, parameter, usage, location, how_found, \
+             last_seen) VALUES ($1, $2, 'rsa', '1024', 'signature', '/etc/key.pem', \
+             'static_scan', now())",
+            [unscored, host_id],
+        )
+        .await;
+
+        assert_eq!(store.backfill_scores().await.unwrap(), 2);
+        let reason = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let query = "SELECT risk_level, risk_rationale FROM findings WHERE id = $1";
+                let row: (Option<String>, Option<String>) = sqlx::query_as(query)
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                row
+            }
+        };
+        let harvest = "harvest now, decrypt later: traffic recorded today can be decrypted once \
+                       a quantum computer exists";
+        assert_eq!(
+            reason(scored).await,
+            (Some("critical".into()), Some(harvest.into()))
+        );
+        let short = "too short to be safe today, quantum computer or not";
+        assert_eq!(
+            reason(unscored).await,
+            (Some("critical".into()), Some(short.into()))
+        );
+        let open: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM remediations WHERE service_id = $1 AND closed_at IS NULL",
+        )
+        .bind(service)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(open, 0, "the finished remediation must not be reopened");
+        assert_eq!(store.backfill_scores().await.unwrap(), 0);
     }
 }

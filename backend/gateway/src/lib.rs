@@ -17,6 +17,7 @@ pub mod routes {
 }
 
 pub mod auth;
+pub mod dotenv;
 pub mod errors;
 pub mod fixtures;
 pub mod ledger_store;

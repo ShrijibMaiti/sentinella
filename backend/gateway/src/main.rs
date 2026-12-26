@@ -27,6 +27,7 @@ impl CredentialStore for NoLogins {
 
 #[tokio::main]
 async fn main() {
+    gateway::dotenv::load().expect("Failed to read .env");
     sentinella_telemetry::init().expect("Failed to initialize telemetry");
     gateway::routes::health::initialize_process_start();
 

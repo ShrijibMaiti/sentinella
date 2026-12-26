@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, host_id, service_id, primitive, parameter, usage, location, how_found\n            FROM findings\n            WHERE risk_level IS NULL OR remediation_class IS NULL\n            ",
+  "query": "\n            SELECT id, host_id, service_id, primitive, parameter, usage, location, how_found,\n                   risk_level IS NOT NULL AND remediation_class IS NOT NULL AS \"scored!\"\n            FROM findings\n            WHERE risk_level IS NULL OR remediation_class IS NULL OR risk_rationale IS NULL\n            ",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,12 @@
             "name": "how_found"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "scored!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -103,8 +109,9 @@
       true,
       false,
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "91aa928c1dd1c93ad4dbfda0706e15c111678d867475640207ba4eca60dca9c4"
+  "hash": "3ddac9b0329fa9ffd659b206804b8f42c3468013343b51c4e96cc6c1a3d17bcd"
 }

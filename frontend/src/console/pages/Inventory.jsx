@@ -111,7 +111,7 @@ function FindingDrawer({ id, services, onClose }) {
               <h3 className="font-mono text-xs text-muted">
                 Risk <span className="ml-1 text-ink">{f.risk_level ?? 'not scored'}</span>
               </h3>
-              <p className="max-w-[40rem] text-sm leading-relaxed text-muted">
+              <p className="max-w-[40rem] text-sm leading-relaxed text-muted first-letter:uppercase">
                 {f.risk_rationale ?? 'The risk scorer has not reached this finding yet.'}
               </p>
             </section>

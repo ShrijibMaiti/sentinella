@@ -172,8 +172,9 @@ docker run -d --name sentinella-db --restart unless-stopped \
 # terminal 1: Temporal, which the control plane gives commands to agents through
 temporal server start-dev
 
-# terminal 2: agents connect on :7443, the console API listens on :3000
-export DATABASE_URL=postgres://postgres:sentinella@127.0.0.1:5432/sentinella
+# terminal 2: agents connect on :7443, the console API listens on :3000. Settings come from
+# backend/.env, which is git-ignored; start from the example.
+cp -n .env.example .env
 SENTINELLA_DEV_LOGINS=1 cargo run -p sentinella-control-plane --bin sentinella-control-plane -- \
   .dev/control-plane 127.0.0.1:7443 127.0.0.1:3000 http://localhost:5173
 
@@ -203,7 +204,8 @@ npm run dev                      # http://localhost:5173, /api forwarded to the 
 ```
 
 To pin the ledger's key, set `VITE_LEDGER_KEY_SHA256` to the `ledger_key` in the control plane's
-`control plane ready` line, before `npm run dev` or `npm run build`. Without it, the Ledger page shows
+`control plane ready` line, before `npm run dev` or `npm run build`: in the environment, or in
+`frontend/.env.local` (see [`frontend/.env.example`](frontend/.env.example)). Without it, the Ledger page shows
 the key's fingerprint for you to compare.
 
 The console is at http://localhost:5173/app. With `SENTINELLA_DEV_LOGINS=1` set on the control plane, sign in
@@ -227,6 +229,34 @@ backend/scripts/demo.sh 8445 --reset   # allow classical clients again, back to 
 
 Set `VITE_LEDGER_KEY_SHA256` for it as for the console, and the ledger check trusts no other key.
 `frontend/scripts/verify-ledger.mjs` does that check on its own, given an access token.
+
+### 7. Your own hosts
+
+The scope says which hosts and services Sentinella may touch. Start from
+[`backend/scope.example.json`](backend/scope.example.json). For each host, set:
+
+- **`host_id`:** a new UUID (`uuidgen`).
+- **`fqdn`:** the name on its agent's certificate.
+- **`addresses`:** the only ones that may be probed.
+- **`services`:** the ports in scope.
+- **`scan_paths`:** the directories the static scanner may read.
+- **`subnet`** (optional): lets agents on the same network probe a host that has no agent of its own.
+
+Raise `version` with every change, and set `expires_at`: after that time, agents refuse everything.
+
+Sign it on a machine that isn't the control plane, and copy across only the signed file and the
+public key:
+
+```bash
+scope() { cargo run -q -p sentinella-control-plane --bin sentinella-scope -- "$@"; }
+scope keygen scope.seed scope.pub                  # once; keep scope.seed off the control plane
+scope sign scope.seed scope.json scope.signed      # refuses duplicate hosts and a past expiry
+```
+
+Put `scope.signed` and `scope.pub` in the control plane's directory, and `scope.pub` in each agent's.
+A running control plane takes a newer `scope.signed` within 15 seconds and stores its hosts and
+services. Agents get the new scope with their next heartbeat. A host dropped from the scope keeps its
+findings and is marked out of scope.
 
 ## Tests
 

@@ -25,6 +25,7 @@ fn role_as_str(role: &Role) -> &'static str {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    gateway::dotenv::load()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     let [command, username, role_name] = args.as_slice() else {
