@@ -17,7 +17,7 @@ export default function Footer() {
             Start with the source.
           </h2>
           <p className="mt-3 max-w-[34rem] leading-relaxed text-muted">
-            Everything this page describes as built is in the repository. The rest is marked in development.
+            Everything this page describes is built, tested and in the repository.
           </p>
         </div>
         <a href={REPO} className={`${primaryButton} self-start lg:self-auto`}>

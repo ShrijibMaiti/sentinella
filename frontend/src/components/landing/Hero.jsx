@@ -84,11 +84,6 @@ export default function Hero() {
               <span className="flex h-6 items-center gap-2.5 font-mono text-sm text-ink">
                 <s.icon aria-hidden="true" className="size-4 text-muted" />
                 {s.name}
-                {s.building && (
-                  <span className="rounded border border-line px-1.5 text-[11px] leading-5 text-faint">
-                    in development
-                  </span>
-                )}
               </span>
               <span className="mt-2 block text-sm leading-relaxed text-muted">{s.text}</span>
             </button>
