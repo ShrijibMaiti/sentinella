@@ -136,6 +136,12 @@ HOOK long SSL_CTX_ctrl(SSL_CTX *, int, long, void *);
 HOOK int SSL_accept(SSL *);
 HOOK int SSL_do_handshake(SSL *);
 HOOK void SSL_set_accept_state(SSL *);
+HOOK int SSL_read(SSL *, void *, int);
+HOOK int SSL_read_ex(SSL *, void *, size_t, size_t *);
+HOOK int SSL_peek(SSL *, void *, int);
+HOOK int SSL_peek_ex(SSL *, void *, size_t, size_t *);
+HOOK int SSL_write(SSL *, const void *, int);
+HOOK int SSL_write_ex(SSL *, const void *, size_t, size_t *);
 
 long SSL_ctrl(SSL *, int, long, void *);
 int SSL_in_before(const SSL *);
@@ -266,8 +272,7 @@ static void report(const struct handshake *handshake, int outcome, uint16_t grou
     __atomic_store_n(&slot->sequence, number + 1, __ATOMIC_RELEASE);
 }
 
-// After every call that may finish a handshake.
-// shortcut: a server that lets SSL_read finish the handshake is not reported; hook SSL_read too if one turns up.
+// After every call that may finish a handshake. Once it is reported, a look at one pointer.
 static void observe(SSL *ssl, int result) {
     if (!events) return;
     struct handshake *handshake = ORIGINAL(SSL_get_ex_data)(ssl, ex_index(CRYPTO_EX_INDEX_SSL));
@@ -332,6 +337,43 @@ int SSL_accept(SSL *ssl) {
 
 int SSL_do_handshake(SSL *ssl) {
     int result = ORIGINAL(SSL_do_handshake)(ssl);
+    observe(ssl, result);
+    return result;
+}
+
+// A server may leave the handshake to its first read or write.
+int SSL_read(SSL *ssl, void *buffer, int size) {
+    int result = ORIGINAL(SSL_read)(ssl, buffer, size);
+    observe(ssl, result);
+    return result;
+}
+
+int SSL_read_ex(SSL *ssl, void *buffer, size_t size, size_t *done) {
+    int result = ORIGINAL(SSL_read_ex)(ssl, buffer, size, done);
+    observe(ssl, result);
+    return result;
+}
+
+int SSL_peek(SSL *ssl, void *buffer, int size) {
+    int result = ORIGINAL(SSL_peek)(ssl, buffer, size);
+    observe(ssl, result);
+    return result;
+}
+
+int SSL_peek_ex(SSL *ssl, void *buffer, size_t size, size_t *done) {
+    int result = ORIGINAL(SSL_peek_ex)(ssl, buffer, size, done);
+    observe(ssl, result);
+    return result;
+}
+
+int SSL_write(SSL *ssl, const void *buffer, int size) {
+    int result = ORIGINAL(SSL_write)(ssl, buffer, size);
+    observe(ssl, result);
+    return result;
+}
+
+int SSL_write_ex(SSL *ssl, const void *buffer, size_t size, size_t *done) {
+    int result = ORIGINAL(SSL_write_ex)(ssl, buffer, size, done);
     observe(ssl, result);
     return result;
 }
