@@ -459,7 +459,11 @@ async fn in_a_namespace() {
     o.step(&agent, ClassicalDeprecated, Hybrid).await;
     o.fail(&agent, Hybrid, PqcPreferred, Hybrid, "").await;
     let _service = legacy_service(&legacy).await;
+    // Exactly as before the attempt: hybrid's policy, not the one it tried, which would have
+    // asked the reluctant client for post-quantum key exchange.
     assert_eq!(clients.see(hybrid_provider()).await, hybrid);
+    assert_eq!(clients.see(reluctant()).await, seen(X25519, "modern"));
+    assert_eq!(clients.see(classical()).await, seen(X25519, "modern"));
     o.step(&agent, Hybrid, PqcPreferred).await;
     o.step(&agent, PqcPreferred, ClassicalDeprecated).await;
 
