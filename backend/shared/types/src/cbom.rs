@@ -157,7 +157,11 @@ fn algorithm_primitive(primitive: Primitive, usage: Usage) -> &'static str {
 fn nist_quantum_security_level(primitive: Primitive, parameter: Option<&str>) -> Option<u8> {
     let set = |prefix: &str| parameter.and_then(|p| p.strip_prefix(prefix));
     match primitive {
-        Primitive::MlKem => match set("ML-KEM-")? {
+        // The agent also reports the hybrids SecP256r1MLKEM768 and SecP384r1MLKEM1024 as ML-KEM,
+        // which are as strong as their ML-KEM half.
+        Primitive::MlKem => match set("ML-KEM-")
+            .or_else(|| parameter?.rsplit_once("MLKEM").map(|(_, size)| size))?
+        {
             "512" => Some(1),
             "768" => Some(3),
             "1024" => Some(5),
