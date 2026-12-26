@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn incomplete_window_is_degraded() {
         let monitor = HandshakeMonitor::new();
-        monitor.record_dropped(3);
+        monitor.record_lost(None, Utc::now(), 3);
 
         let metrics = monitor.snapshot();
         let (status, _) = evaluate_health(&metrics);

@@ -7,8 +7,10 @@ use futures_util::StreamExt;
 use sentinella_crypto::install_pqc_only;
 use sentinella_crypto::scope::is_issued_to;
 use sentinella_proto::v1::agent_server::{Agent, AgentServer};
+use sentinella_proto::v1::handshake_report::Report;
 use sentinella_proto::v1::{
-    self, HandshakeEvent, RemediationCmd, RemediationResult, ServiceKey, StreamHandshakesRequest,
+    self, HandshakeEvent, HandshakeLoss, HandshakeReport, RemediationCmd, RemediationResult,
+    ServiceKey, StreamHandshakesRequest,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -22,7 +24,7 @@ use tracing::warn;
 
 use crate::discovery::ebpf::sigalg_name;
 use crate::remediation::proxy::Brokered;
-use crate::remediation::Remediator;
+use crate::remediation::{Lost, Remediator};
 
 struct Service {
     /// Name in the control plane's certificate. Other agents have certificates from the same CA.
@@ -59,7 +61,7 @@ impl Agent for Service {
     }
 
     type StreamHandshakesStream =
-        Pin<Box<dyn Stream<Item = Result<HandshakeEvent, Status>> + Send>>;
+        Pin<Box<dyn Stream<Item = Result<HandshakeReport, Status>> + Send>>;
 
     async fn stream_handshakes(
         &self,
@@ -70,28 +72,26 @@ impl Agent for Service {
         let host_id = remediator
             .host_id()
             .ok_or_else(|| Status::internal("agent host ID is unavailable"))?;
-        let events =
-            BroadcastStream::new(remediator.brokered()).scan(false, move |terminated, item| {
-                let output = if *terminated {
-                    None
-                } else {
-                    Some(match item {
-                        Ok(brokered) => Ok(event(brokered, host_id)),
-                        Err(BroadcastStreamRecvError::Lagged(missed)) => {
-                            warn!(
-                                missed,
-                                "the control plane reads too slowly; terminating handshake stream"
-                            );
-                            *terminated = true;
-                            Err(Status::data_loss(format!(
-                                "agent dropped {missed} handshake events"
-                            )))
-                        }
-                    })
-                };
-
-                std::future::ready(output)
-            });
+        // Whatever is lost on the way is reported in its place, and the stream goes on.
+        let brokered = BroadcastStream::new(remediator.brokered()).map(move |item| match item {
+            Ok(brokered) => Report::Handshake(event(brokered, host_id)),
+            Err(BroadcastStreamRecvError::Lagged(missed)) => {
+                warn!(missed, "the control plane reads handshakes too slowly");
+                Report::Loss(loss(None, missed, host_id))
+            }
+        });
+        let lost = BroadcastStream::new(remediator.lost()).map(move |item| match item {
+            Ok(Lost { port, count }) => Report::Loss(loss(port, count, host_id)),
+            // Each report missed stood for one handshake or more.
+            Err(BroadcastStreamRecvError::Lagged(missed)) => {
+                Report::Loss(loss(None, missed, host_id))
+            }
+        });
+        let events = futures_util::stream::select(brokered, lost).map(|report| {
+            Ok(HandshakeReport {
+                report: Some(report),
+            })
+        });
 
         // Serving stops only once every call has ended, and this one would not otherwise.
         let mut shutdown = self.shutdown.clone();
@@ -101,13 +101,25 @@ impl Agent for Service {
         Ok(Response::new(Box::pin(events.take_until(stopping))))
     }
 }
+fn key(port: u16, host_id: uuid::Uuid) -> ServiceKey {
+    ServiceKey {
+        host_id: host_id.to_string(),
+        port: port.into(),
+        proto: v1::Proto::Tcp.into(),
+    }
+}
+
+fn loss(port: Option<u16>, count: u64, host_id: uuid::Uuid) -> HandshakeLoss {
+    HandshakeLoss {
+        service: port.map(|port| key(port, host_id)),
+        at: Some(std::time::SystemTime::now().into()),
+        count,
+    }
+}
+
 fn event(brokered: Brokered, host_id: uuid::Uuid) -> HandshakeEvent {
     HandshakeEvent {
-        service: Some(ServiceKey {
-            host_id: host_id.to_string(),
-            port: brokered.port.into(),
-            proto: v1::Proto::Tcp.into(),
-        }),
+        service: Some(key(brokered.port, host_id)),
         at: Some(std::time::SystemTime::now().into()),
         success: brokered.failure.is_none(),
         group: brokered.group.map(|group| format!("{group:?}")),

@@ -16,7 +16,7 @@ service ControlPlane {
 // Served by each agent, called by the control plane.
 service Agent {
   rpc ExecuteRemediation(RemediationCmd) returns (RemediationResult);
-  rpc StreamHandshakes(StreamHandshakesRequest) returns (stream HandshakeEvent);
+  rpc StreamHandshakes(StreamHandshakesRequest) returns (stream HandshakeReport);
 }
 
 message Observation {
@@ -93,6 +93,9 @@ message SignedScope {
   bytes manifest = 1;
   bytes ed25519_signature = 2;
   bytes ml_dsa_65_signature = 3;
+  // Not signed, since it only narrows what the scope allows: the hosts this agent is to probe,
+  // its own and its share of those that run no agent. Empty if it is to probe every host.
+  repeated string probe_host_ids = 4;
 }
 
 // Idempotent: repeating a command whose target state is already reached succeeds.
@@ -117,6 +120,21 @@ message RemediationResult {
 }
 
 message StreamHandshakesRequest {}
+
+message HandshakeReport {
+  oneof report {
+    HandshakeEvent handshake = 1;
+    HandshakeLoss loss = 2;
+  }
+}
+
+// Handshakes that took place but cannot be reported, so the counts they would be in are short.
+message HandshakeLoss {
+  // Unset when the agent cannot tell which service they were on.
+  ServiceKey service = 1;
+  google.protobuf.Timestamp at = 2;
+  uint64 count = 3;
+}
 
 message HandshakeEvent {
   ServiceKey service = 1;

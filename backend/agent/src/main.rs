@@ -65,6 +65,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     log_scope(&store, &certificate);
 
     let (scopes, receiver) = watch::channel(store.current().cloned());
+    let (assigned, assigned_rx) = watch::channel(None);
 
     // Shared shutdown signal for all background tasks.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -82,7 +83,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         break;
                     }
                     _ = interval.tick() => {
-                        match heartbeat(&mut client, &mut store).await {
+                        match heartbeat(&mut client, &mut store, &assigned).await {
                             Ok(true) => {
                                 log_scope(&store, &certificate);
                                 scopes.send_replace(store.current().cloned());
@@ -136,6 +137,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut report_shutdown_rx = shutdown_rx.clone();
     let report_client = client.clone();
     let mut resumed = remediator.resumed();
+    let served_keys = remediator.served_keys();
 
     let discovery_task = tokio::spawn(async move {
         tokio::join!(
@@ -149,7 +151,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             async move {
                 // Probing a service before its proxy is back would report it refusing everyone.
                 if resumed.wait_for(|done| *done).await.is_ok() {
-                    discovery::run(receiver, certificate, client).await;
+                    discovery::run(receiver, certificate, client, served_keys, assigned_rx).await;
                 }
             },
         );

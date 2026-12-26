@@ -98,6 +98,7 @@ impl From<scope::SignedScope> for v1::SignedScope {
             manifest: s.manifest,
             ed25519_signature: s.signature.ed25519,
             ml_dsa_65_signature: s.signature.ml_dsa_65,
+            probe_host_ids: vec![],
         }
     }
 }

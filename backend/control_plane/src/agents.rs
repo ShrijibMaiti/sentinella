@@ -90,25 +90,39 @@ impl Agents {
         Ok(result)
     }
 
-    /// Handshakes that the host's proxies broker from now on. Ends when the agent goes away.
-    pub async fn handshakes(
+    /// What the host reports from now on: each handshake its proxies and shims see, and any it
+    /// could not tell of. Ends when the agent goes away.
+    pub async fn reports(
         &self,
         host_id: Uuid,
-    ) -> Result<impl Stream<Item = Result<HandshakeEvent, Status>>, Status> {
+    ) -> Result<impl Stream<Item = Result<Report, Status>>, Status> {
         let scope = self.authorizer.scope();
         let host = scope.authorize_host(host_id, Utc::now());
         let host = host.map_err(|denied| Status::permission_denied(denied.to_string()))?;
         let mut client = self.connect(host).await?;
-        let events = client.stream_handshakes(StreamHandshakesRequest {}).await?;
+        let reports = client.stream_handshakes(StreamHandshakesRequest {}).await?;
         let host = host.clone();
-        Ok(events.into_inner().filter_map(move |event| match event {
-            Ok(event) => match check(&host, event) {
-                Ok(event) => Some(Ok(event)),
+        Ok(reports.into_inner().filter_map(move |report| match report {
+            Ok(report) => match check_report(&host, report) {
+                Ok(report) => Some(Ok(report)),
                 Err(reason) => {
-                    warn!(agent = %host.fqdn, %reason, "handshake rejected");
+                    warn!(agent = %host.fqdn, %reason, "handshake report rejected");
                     None
                 }
             },
+            Err(status) => Some(Err(status)),
+        }))
+    }
+
+    /// Only the handshakes of [`Self::reports`].
+    pub async fn handshakes(
+        &self,
+        host_id: Uuid,
+    ) -> Result<impl Stream<Item = Result<HandshakeEvent, Status>>, Status> {
+        let reports = self.reports(host_id).await?;
+        Ok(reports.filter_map(|report| match report {
+            Ok(Report::Handshake(event)) => Some(Ok(event)),
+            Ok(Report::Lost { .. }) => None,
             Err(status) => Some(Err(status)),
         }))
     }
@@ -161,7 +175,7 @@ impl Agents {
 
             let result = tokio::select! {
                 _ = shutdown.changed() => return,
-                result = self.handshakes(host.host_id) => result,
+                result = self.reports(host.host_id) => result,
             };
 
             let error = match result {
@@ -177,7 +191,15 @@ impl Agents {
                         };
 
                         match item {
-                            Some(Ok(event)) => {
+                            Some(Ok(Report::Lost {
+                                service_id,
+                                at,
+                                count,
+                            })) => {
+                                warn!(agent, ?service_id, count, "handshakes were lost");
+                                monitor.record_lost(service_id, at, count);
+                            }
+                            Some(Ok(Report::Handshake(event))) => {
                                 match event.failure {
                                     Some(HandshakeFailure::Service) => {
                                         warn!(agent, ?event, "a service failed its proxy")
@@ -195,18 +217,6 @@ impl Agents {
                 }
                 Err(error) => error,
             };
-
-            // The Agent reports its exact broadcast lag count using DATA_LOSS.
-            // Ordinary disconnects must not be counted as dropped handshake events.
-            if error.code() == tonic::Code::DataLoss {
-                if let Some(count) = reported_dropped_events(&error) {
-                    monitor.record_dropped(count);
-                    warn!(agent, count, "upstream handshake events were dropped");
-                } else {
-                    warn!(agent, %error, "agent reported DATA_LOSS with an unrecognized message");
-                }
-                continue;
-            }
 
             match warned {
                 false => warn!(
@@ -257,7 +267,54 @@ impl Agents {
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// One report on a host's handshake stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Report {
+    Handshake(HandshakeEvent),
+    /// Handshakes that took place but could not be reported: on this service, if the agent knows.
+    Lost {
+        service_id: Option<Uuid>,
+        at: DateTime<Utc>,
+        count: u64,
+    },
+}
+
+fn check_report(host: &ScopeEntry, report: v1::HandshakeReport) -> Result<Report, Error> {
+    match report.report.ok_or("an empty report")? {
+        v1::handshake_report::Report::Handshake(event) => {
+            Ok(Report::Handshake(check(host, event)?))
+        }
+        v1::handshake_report::Report::Loss(loss) => {
+            if loss.count == 0 {
+                return Err("a loss of no handshakes".into());
+            }
+            Ok(Report::Lost {
+                service_id: loss.service.map(|s| authorized(host, s)).transpose()?,
+                at: time(loss.at.map(|at| (at.seconds, at.nanos)))?,
+                count: loss.count,
+            })
+        }
+    }
+}
+
 /// An agent may only report on the authorized services of its own host.
+fn authorized(host: &ScopeEntry, service: v1::ServiceKey) -> Result<Uuid, Error> {
+    let (port, proto) = (service.port, Proto::try_from(service.proto())?);
+    let mut services = host.services.iter();
+    let service = services
+        .find(|s| u32::from(s.port) == port && s.proto == proto)
+        .filter(|_| service.host_id.parse() == Ok(host.host_id))
+        .ok_or("not an authorized service of this host")?;
+    Ok(service_id(host.host_id, service.port, service.proto))
+}
+
+/// Never later than now, whatever the agent's clock says.
+fn time(at: Option<(i64, i32)>) -> Result<DateTime<Utc>, Error> {
+    let (seconds, nanos) = at.ok_or("no time")?;
+    let at = DateTime::from_timestamp(seconds, nanos.try_into()?);
+    Ok(at.ok_or("no such time")?.min(Utc::now()))
+}
+
 fn check(host: &ScopeEntry, event: v1::HandshakeEvent) -> Result<HandshakeEvent, Error> {
     let failure = match event.failure {
         Some(_) => Some(event.failure().try_into()?),
@@ -266,69 +323,18 @@ fn check(host: &ScopeEntry, event: v1::HandshakeEvent) -> Result<HandshakeEvent,
     if event.success == failure.is_some() {
         return Err("it says both that it failed and that it did not".into());
     }
-    let service = event.service.ok_or("no service")?;
-    let (port, proto) = (service.port, Proto::try_from(service.proto())?);
-    let mut services = host.services.iter();
-    let service = services
-        .find(|s| u32::from(s.port) == port && s.proto == proto)
-        .filter(|_| service.host_id.parse() == Ok(host.host_id))
-        .ok_or("not an authorized service of this host")?;
+    let service_id = authorized(host, event.service.ok_or("no service")?)?;
     check_length(&event.group, MAX_NAME)?;
     check_length(&event.sigalg, MAX_NAME)?;
-    let at = event.at.ok_or("no time")?;
-    let at = DateTime::from_timestamp(at.seconds, at.nanos.try_into()?);
     Ok(HandshakeEvent {
-        service_id: service_id(host.host_id, service.port, service.proto),
-        at: at.ok_or("no such time")?.min(Utc::now()),
+        service_id,
+        at: time(event.at.map(|at| (at.seconds, at.nanos)))?,
         success: event.success,
         group: event.group,
         sigalg: event.sigalg,
         latency_us: event.latency_us,
         failure,
     })
-}
-
-/// Extracts the exact event-loss count reported by the Agent stream.
-fn reported_dropped_events(status: &Status) -> Option<u64> {
-    if status.code() != tonic::Code::DataLoss {
-        return None;
-    }
-
-    status
-        .message()
-        .strip_prefix("agent dropped ")
-        .and_then(|message| message.strip_suffix(" handshake events"))
-        .and_then(|count| count.parse::<u64>().ok())
-}
-
-#[cfg(test)]
-mod monitor_loss_tests {
-    use super::reported_dropped_events;
-    use tonic::Status;
-
-    #[test]
-    fn extracts_agent_reported_loss_count() {
-        let status = Status::data_loss("agent dropped 17 handshake events");
-        assert_eq!(reported_dropped_events(&status), Some(17));
-    }
-
-    #[test]
-    fn rejects_ordinary_disconnects() {
-        let status = Status::unavailable("connection closed");
-        assert_eq!(reported_dropped_events(&status), None);
-    }
-
-    #[test]
-    fn rejects_unrecognized_data_loss_messages() {
-        let status = Status::data_loss("stream data lost");
-        assert_eq!(reported_dropped_events(&status), None);
-    }
-
-    #[test]
-    fn rejects_malformed_loss_counts() {
-        let status = Status::data_loss("agent dropped many handshake events");
-        assert_eq!(reported_dropped_events(&status), None);
-    }
 }
 
 #[cfg(test)]
@@ -380,6 +386,44 @@ mod tests {
             at: None,
             ..event(1, 8443, v1::Proto::Tcp)
         };
+        let report = |report| v1::HandshakeReport {
+            report: Some(report),
+        };
+        let loss = |service, count| {
+            report(v1::handshake_report::Report::Loss(v1::HandshakeLoss {
+                service,
+                at: Some(std::time::SystemTime::now().into()),
+                count,
+            }))
+        };
+        let key = |host: u128, port| v1::ServiceKey {
+            host_id: Uuid::from_u128(host).to_string(),
+            port,
+            proto: v1::Proto::Tcp.into(),
+        };
+        let lost = check_report(&host, loss(Some(key(1, 8443)), 3)).unwrap();
+        assert!(matches!(
+            lost,
+            Report::Lost { service_id: Some(id), count: 3, .. } if id == passed.service_id
+        ));
+        let unknown = check_report(&host, loss(None, 2)).unwrap();
+        assert!(matches!(
+            unknown,
+            Report::Lost {
+                service_id: None,
+                count: 2,
+                ..
+            }
+        ));
+        for refused in [
+            loss(Some(key(2, 8443)), 1),
+            loss(Some(key(1, 22)), 1),
+            loss(None, 0),
+            v1::HandshakeReport { report: None },
+        ] {
+            assert!(check_report(&host, refused.clone()).is_err(), "{refused:?}");
+        }
+
         for refused in [
             event(2, 8443, v1::Proto::Tcp),
             event(1, 22, v1::Proto::Tcp),

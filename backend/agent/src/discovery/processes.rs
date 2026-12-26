@@ -1,14 +1,56 @@
-//! Which process is behind which service port, and which TLS library it uses. From /proc only.
+//! Which process is behind which service port, and which TLS library it uses. From /proc, and
+//! from the container engine for the ports it publishes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sentinella_types::service::LinkType;
+use serde::Deserialize;
+use tracing::{debug, warn};
+
+/// The API sockets of Docker and of rootful Podman, which answer the same request.
+const ENGINES: [&str; 2] = ["/var/run/docker.sock", "/run/podman/podman.sock"];
+
+/// `DOCKER_HOST` if it names a local socket, as Docker's own tools take it, else the usual ones.
+fn engines() -> Vec<PathBuf> {
+    let host = std::env::var("DOCKER_HOST").ok();
+    match host
+        .as_deref()
+        .and_then(|host| host.strip_prefix("unix://"))
+    {
+        Some(socket) => vec![socket.into()],
+        None => ENGINES.iter().map(PathBuf::from).collect(),
+    }
+}
+
+/// Where the containers that this host publishes `port` for serve it: their own addresses and
+/// port.
+pub fn published_inside(port: u16) -> Vec<SocketAddr> {
+    let mut inside = vec![];
+    for socket in engines() {
+        match engine_published(&socket) {
+            Ok(published) => {
+                let published = published
+                    .into_iter()
+                    .filter(|(_, host)| host.port() == port);
+                inside.extend(published.map(|(inside, _)| inside));
+            }
+            Err(error) => debug!(?socket, %error, "no container engine to ask"),
+        }
+    }
+    inside.sort();
+    inside.dedup();
+    inside
+}
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Far above the listing of a host's containers, so a confused engine cannot exhaust memory.
+const MAX_ENGINE_RESPONSE: u64 = 32 << 20;
 
 /// How long to watch a library that no running program uses: long enough for hourly jobs, while
 /// the files of a removed container are eventually let go.
@@ -32,6 +74,8 @@ pub struct OpenSsl {
 pub struct Server {
     pub link_type: LinkType,
     pub openssl_version: Option<String>,
+    /// A PKCS#11 module is loaded. Whether the server's key is the one it holds, only the
+    /// handshakes eBPF sees can tell.
     pub key_in_hardware: bool,
 }
 
@@ -45,6 +89,8 @@ pub struct Snapshot {
     /// Addresses of each container network namespace.
     container_addresses: HashMap<u32, Vec<IpAddr>>,
     pub libraries: HashMap<LibraryId, OpenSsl>,
+    /// PKCS#11 modules that servers have loaded, through `/proc/<pid>/root`.
+    pub modules: HashMap<LibraryId, PathBuf>,
     /// By the port clients of this host connect to.
     pub servers: BTreeMap<u16, Server>,
     /// Programs, with their network, that `learn` has looked at.
@@ -89,6 +135,13 @@ impl Snapshot {
                 network,
                 library: snapshot.find_library(pid, previous),
             });
+        }
+        for socket in engines() {
+            match engine_published(&socket) {
+                Ok(published) => snapshot.published.extend(published),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => warn!(?socket, %error, "cannot ask the container engine its ports"),
+            }
         }
         snapshot.find_servers(&processes);
         for (id, library) in &previous.libraries {
@@ -173,7 +226,7 @@ impl Snapshot {
                 let Some(port) = port else {
                     continue;
                 };
-                let server = self.describe(process);
+                let server = self.describe(process.pid, process.library);
                 let known = self.servers.entry(port).or_insert_with(|| server.clone());
                 // One of several processes sharing the socket may be the one with the library.
                 if known.link_type != LinkType::Dynamic {
@@ -183,10 +236,18 @@ impl Snapshot {
         }
     }
 
-    fn describe(&self, process: &Process) -> Server {
-        let maps = fs::read_to_string(format!("/proc/{}/maps", process.pid));
-        let key_in_hardware = maps.is_ok_and(|maps| holds_hardware_key(&maps));
-        match process.library.and_then(|id| self.libraries.get(&id)) {
+    fn describe(&mut self, pid: u32, library: Option<LibraryId>) -> Server {
+        let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        let modules = hardware_modules(&maps);
+        let key_in_hardware = !modules.is_empty();
+        for module in modules {
+            let path = Path::new(&format!("/proc/{pid}/root")).join(module);
+            if let Ok(metadata) = fs::metadata(&path) {
+                let id = (metadata.ino(), metadata.size(), metadata.mtime());
+                self.modules.insert(id, path);
+            }
+        }
+        match library.and_then(|id| self.libraries.get(&id)) {
             Some(library) => Server {
                 link_type: LinkType::Dynamic,
                 openssl_version: library.version.clone(),
@@ -194,7 +255,7 @@ impl Snapshot {
             },
             None => Server {
                 // A dynamic program without libssl, such as Java, has its TLS somewhere else.
-                link_type: match is_static(process.pid) {
+                link_type: match is_static(pid) {
                     Ok(true) => LinkType::Static,
                     _ => LinkType::Unknown,
                 },
@@ -313,8 +374,6 @@ fn local_addresses(fib_trie: &str) -> Vec<IpAddr> {
 }
 
 /// Container and host address from the command line of a `docker-proxy`.
-// shortcut: ports published with Docker's userland proxy turned off, or by another container
-// engine, stay unresolved. Ask the engine's API once such a host has to be covered.
 fn published(arguments: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
     let arguments: Vec<&str> = arguments
         .split(|b| *b == 0)
@@ -335,19 +394,102 @@ fn published(arguments: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
     ))
 }
 
-/// Whether a process has a PKCS#11 module loaded, as a program does whose key lives in a hardware
+/// Container and host address of each TCP port the engine behind `socket` publishes, including
+/// those without a `docker-proxy`: with Docker's userland proxy off, and with Podman.
+fn engine_published(socket: &Path) -> io::Result<Vec<(SocketAddr, SocketAddr)>> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(ENGINE_TIMEOUT))?;
+    stream.set_write_timeout(Some(ENGINE_TIMEOUT))?;
+    // HTTP/1.0, so the engine closes the connection after a body sent whole.
+    stream.write_all(b"GET /containers/json HTTP/1.0\r\nHost: engine\r\n\r\n")?;
+    let mut response = vec![];
+    stream
+        .take(MAX_ENGINE_RESPONSE)
+        .read_to_end(&mut response)?;
+    let published = containers(&response);
+    published.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unexpected answer"))
+}
+
+/// Reads the engine's answer to `GET /containers/json`.
+fn containers(response: &[u8]) -> Option<Vec<(SocketAddr, SocketAddr)>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Container {
+        #[serde(default)]
+        ports: Vec<Port>,
+        network_settings: Option<Settings>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Settings {
+        #[serde(default)]
+        networks: HashMap<String, Network>,
+    }
+    #[derive(Deserialize)]
+    struct Network {
+        #[serde(rename = "IPAddress", default)]
+        ipv4: String,
+        #[serde(rename = "GlobalIPv6Address", default)]
+        ipv6: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Port {
+        #[serde(rename = "IP", default)]
+        ip: String,
+        private_port: u16,
+        public_port: Option<u16>,
+        #[serde(rename = "Type")]
+        kind: String,
+    }
+
+    let body = memchr::memmem::find(response, b"\r\n\r\n")? + 4;
+    let status = response.split(|b| *b == b' ').nth(1)?;
+    if !response.starts_with(b"HTTP/1.") || status != b"200" {
+        debug!(head = %String::from_utf8_lossy(&response[..body]), "container engine refused");
+        return None;
+    }
+    let containers: Vec<Container> = serde_json::from_slice(&response[body..]).ok()?;
+    let mut published = vec![];
+    for container in containers {
+        let networks = container
+            .network_settings
+            .map(|s| s.networks)
+            .unwrap_or_default();
+        let addresses: Vec<IpAddr> = networks
+            .values()
+            .flat_map(|n| [&n.ipv4, &n.ipv6])
+            .filter_map(|ip| ip.parse().ok())
+            .collect();
+        for port in container.ports.iter().filter(|p| p.kind == "tcp") {
+            let Some(public) = port.public_port else {
+                continue;
+            };
+            let host = port.ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+            let host = SocketAddr::new(host, public);
+            let inside = addresses
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port.private_port));
+            published.extend(inside.map(|inside| (inside, host)));
+        }
+    }
+    Some(published)
+}
+
+/// The PKCS#11 modules a process has loaded, as a program does whose key may live in a hardware
 /// security module: OpenSSL's pkcs11 provider or engine, SoftHSM, or a vendor's Cryptoki library.
-// shortcut: a module loaded for something other than the server's key, such as a smartcard reader,
-// also counts. That errs towards planning. Ask the TLS library which key it serves if it matters.
-fn holds_hardware_key(maps: &str) -> bool {
+/// Paths are relative to the process's own root.
+fn hardware_modules(maps: &str) -> BTreeSet<&str> {
     const MODULES: [&str; 4] = ["pkcs11", "cryptoki", "softhsm", "cknfast"];
-    let names = maps
+    let paths = maps
         .lines()
-        .filter_map(|l| l.rsplit_once('/'))
-        .map(|(_, n)| n);
-    names
-        .map(str::to_ascii_lowercase)
-        .any(|name| MODULES.iter().any(|m| name.contains(m)))
+        .filter_map(|l| l.split_once('/'))
+        .map(|(_, p)| p);
+    let module = |path: &&str| {
+        let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+        MODULES.iter().any(|m| name.contains(m))
+    };
+    paths.filter(module).collect()
 }
 
 /// Every libcrypto contains its version as text: `OpenSSL 3.5.5 27 Jan 2026`.
@@ -428,6 +570,18 @@ mod tests {
         assert_eq!(published(proxy.as_bytes()), Some(expected));
         assert_eq!(published(b"docker-proxy\0-proto\0tcp\0-host-port"), None);
 
+        // As Docker 29 answers, shortened: one published port, one only exposed, one over UDP.
+        let engine = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[\
+            {\"Ports\":[{\"IP\":\"127.0.0.1\",\"PrivatePort\":8443,\"PublicPort\":8447,\"Type\":\"tcp\"},\
+            {\"PrivatePort\":9000,\"Type\":\"tcp\"},\
+            {\"IP\":\"0.0.0.0\",\"PrivatePort\":53,\"PublicPort\":53,\"Type\":\"udp\"}],\
+            \"NetworkSettings\":{\"Networks\":{\"app\":{\"IPAddress\":\"172.18.0.2\",\"GlobalIPv6Address\":\"\"}}}},\
+            {\"Ports\":[{\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"}],\
+            \"NetworkSettings\":{\"Networks\":{\"host\":{\"IPAddress\":\"\"}}}}]";
+        assert_eq!(containers(engine), Some(vec![expected]));
+        let refused = b"HTTP/1.0 403 Forbidden\r\n\r\n{\"message\":\"denied\"}";
+        assert_eq!(containers(refused), None);
+
         let library = b"\0OpenSSL DH Method\0OpenSSL 3.5.5 27 Jan 2026\0";
         assert_eq!(openssl_version(library).as_deref(), Some("3.5.5"));
     }
@@ -465,21 +619,19 @@ mod tests {
             |path: &str| format!("7f3a1c000000-7f3a1c021000 r-xp 00000000 08:20 1234   {path}\n");
         let openssl =
             line("/usr/lib/x86_64-linux-gnu/libssl.so.3") + "7ffd2e000000 rw-p 0 0 0  [stack]\n";
-        assert!(!holds_hardware_key(&openssl));
+        assert!(hardware_modules(&openssl).is_empty());
         // p11-kit only reads the trust store.
-        assert!(!holds_hardware_key(
-            &(openssl.clone() + &line("/usr/lib/x86_64-linux-gnu/libp11-kit.so.0"))
-        ));
+        let p11_kit = openssl.clone() + &line("/usr/lib/x86_64-linux-gnu/libp11-kit.so.0");
+        assert!(hardware_modules(&p11_kit).is_empty());
         for module in [
             "/usr/lib/x86_64-linux-gnu/ossl-modules/pkcs11.so",
             "/usr/lib/softhsm/libsofthsm2.so",
             "/usr/safenet/lunaclient/lib/libCryptoki2_64.so",
             "/opt/nfast/toolkits/pkcs11/libcknfast.so (deleted)",
         ] {
-            assert!(
-                holds_hardware_key(&(openssl.clone() + &line(module))),
-                "{module}"
-            );
+            // Mapped in several parts, but one module.
+            let maps = openssl.clone() + &line(module) + &line(module);
+            assert_eq!(hardware_modules(&maps), BTreeSet::from([&module[1..]]));
         }
     }
 }

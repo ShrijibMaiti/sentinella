@@ -14,13 +14,16 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 use crate::authorizer::Authorizer;
 use crate::findings::{check, Store};
+use crate::probing::Agents;
 
 struct Service {
     authorizer: Arc<Authorizer>,
     store: Arc<dyn Store>,
+    agents: Agents,
 }
 
 /// The host the client certificate was issued to, never what the message claims.
@@ -74,11 +77,16 @@ impl ControlPlane for Service {
         let host = caller(&scope, &request);
         let agent_version = request.get_ref().current_version;
         let peer = request.remote_addr();
+        let mut signed: SignedScope = scope.signed().clone().into();
         match host {
-            Some(host) => info!(host = %host.fqdn, agent_version, "heartbeat"),
+            Some(host) => {
+                info!(host = %host.fqdn, agent_version, "heartbeat");
+                let hosts = self.agents.heartbeat(scope.manifest(), host.host_id);
+                signed.probe_host_ids = hosts.iter().map(Uuid::to_string).collect();
+            }
             None => warn!(?peer, agent_version, "heartbeat from a host not in scope"),
         }
-        Ok(Response::new(scope.signed().clone().into()))
+        Ok(Response::new(signed))
     }
 }
 
@@ -96,7 +104,11 @@ pub async fn serve(
 
     Server::builder()
         .tls_config(ServerTlsConfig::new().identity(identity).client_ca_root(ca))?
-        .add_service(ControlPlaneServer::new(Service { authorizer, store }))
+        .add_service(ControlPlaneServer::new(Service {
+            authorizer,
+            store,
+            agents: Agents::default(),
+        }))
         .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
             if !*shutdown.borrow() {
                 let _ = shutdown.changed().await;

@@ -91,6 +91,10 @@ struct event {
 	char digest[16];
 	// Set once reported, so that reads and writes of application data cost next to nothing.
 	__u32 finished;
+	// Whether the server's private key was used, and whether a PKCS#11 module used it.
+	__u8 key_used;
+	__u8 key_in_module;
+	__u8 padding[2];
 };
 
 struct call {
@@ -217,6 +221,8 @@ static __always_inline void note_server_hello(struct event *event, const void *d
 	// Anything seen so far was an offer, not what the server chose.
 	__builtin_memset(event->group, 0, sizeof(event->group));
 	event->signature_length = 0;
+	event->key_used = 0;
+	event->key_in_module = 0;
 }
 
 static __always_inline int enter(__u64 ssl, int may_restart)
@@ -405,8 +411,37 @@ int sign_return(struct pt_regs *ctx)
 	struct event *event = handshake_of(call);
 	__u64 length;
 	if (event && call->relevant && event->is_server &&
-	    !bpf_probe_read_user(&length, sizeof(length), (void *)call->signature_length))
+	    !bpf_probe_read_user(&length, sizeof(length), (void *)call->signature_length)) {
 		event->signature_length = length;
+		event->key_used = 1;
+	}
+	return 0;
+}
+
+static __always_inline struct event *server_handshake(void)
+{
+	struct event *event = handshake_of(current_call());
+	return event && event->hello_length && event->is_server ? event : 0;
+}
+
+// In TLS 1.2 with RSA key transport, the server decrypts the session secret instead of signing.
+SEC("uprobe")
+int decrypt(struct pt_regs *ctx)
+{
+	struct event *event = server_handshake();
+	if (event)
+		event->key_used = 1;
+	return 0;
+}
+
+// A PKCS#11 module about to sign or decrypt. On the server's side of a handshake that is the
+// server's own key at work, which then lives in the module rather than in a file.
+SEC("uprobe")
+int cryptoki_use(struct pt_regs *ctx)
+{
+	struct event *event = server_handshake();
+	if (event)
+		event->key_used = event->key_in_module = 1;
 	return 0;
 }
 

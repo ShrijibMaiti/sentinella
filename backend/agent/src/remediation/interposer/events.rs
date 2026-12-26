@@ -176,6 +176,13 @@ struct Followed {
 }
 
 impl Followed {
+    /// The port its clients use, unless it serves several: a lost slot does not say which.
+    fn port(&self) -> Option<u16> {
+        let mut ports = self.ports.values();
+        let first = *ports.next()?;
+        ports.all(|port| *port == first).then_some(first)
+    }
+
     fn brokered(&self, seen: Seen) -> Option<Brokered> {
         Some(Brokered {
             port: *self.ports.get(&seen.port)?,
@@ -190,6 +197,14 @@ impl Followed {
             latency: seen.latency,
         })
     }
+}
+
+/// Handshakes that took place but were overwritten before they could be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lost {
+    /// The port the service's clients use, or `None` if it cannot be told.
+    pub port: Option<u16>,
+    pub count: u64,
 }
 
 /// Follows the shims of interposed services, each by the directory its files are in.
@@ -229,9 +244,9 @@ impl Relay {
         }
     }
 
-    /// What the shims saw since the last call.
-    pub fn read(&mut self) -> Vec<Brokered> {
-        let mut brokered = vec![];
+    /// What the shims saw since the last call, and how many handshakes they could not tell of.
+    pub fn read(&mut self) -> (Vec<Brokered>, Vec<Lost>) {
+        let (mut brokered, mut lost) = (vec![], vec![]);
         for (directory, followed) in &mut self.followed {
             if followed.events.is_none() {
                 let file = followed.target.runner.open("events", libc::O_RDONLY);
@@ -240,18 +255,21 @@ impl Relay {
             let Some(events) = &mut followed.events else {
                 continue;
             };
-            let (seen, lost) = events.read();
-            if lost > 0 {
-                // shortcut: only logged, not shown as an incomplete window in the console; it takes
-                // more than 16000 handshakes a second on one service.
+            let (seen, missed) = events.read();
+            if missed > 0 {
+                // It takes more than 16000 handshakes a second on one service.
                 warn!(
                     directory,
-                    lost, "handshakes of an interposed service were lost"
+                    missed, "handshakes of an interposed service were lost"
                 );
+                lost.push(Lost {
+                    port: followed.port(),
+                    count: missed,
+                });
             }
             brokered.extend(seen.into_iter().filter_map(|seen| followed.brokered(seen)));
         }
-        brokered
+        (brokered, lost)
     }
 }
 
@@ -362,5 +380,22 @@ mod tests {
         assert_eq!(ports, [Some((443, client)), Some((443, client)), None]);
         let refused = followed.brokered(seen(8443, Outcome::Refused)).unwrap();
         assert_eq!(refused.failure, Some(HandshakeFailure::Refused));
+    }
+
+    #[test]
+    fn a_loss_is_put_on_a_service_only_when_there_is_one() {
+        let followed = |ports: &[(u16, u16)]| Followed {
+            target: Target {
+                runner: super::super::Runner::Systemd("web.service".into()),
+                port: 8443,
+                alone: false,
+            },
+            events: None,
+            ports: ports.iter().copied().collect(),
+        };
+        assert_eq!(followed(&[(8443, 443), (0, 443)]).port(), Some(443));
+        // A lost slot does not say which of two services it was.
+        assert_eq!(followed(&[(8443, 443), (9443, 943)]).port(), None);
+        assert_eq!(followed(&[]).port(), None);
     }
 }

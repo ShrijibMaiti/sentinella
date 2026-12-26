@@ -5,5 +5,6 @@ pub mod findings;
 pub mod grpc;
 pub mod ledger;
 pub mod orchestrator;
+pub mod probing;
 pub mod risk;
 pub mod store;

@@ -29,9 +29,12 @@ use tonic::Status;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+pub use self::interposer::events::Lost;
 use self::interposer::{events::Relay, Target};
 use self::proxy::{redirect, terminator, Brokered, Error, Keys, Policy, Proxy};
-use crate::discovery::processes::Snapshot;
+use crate::discovery::depmap::ServedKeys;
+use crate::discovery::key_in_hardware;
+use crate::discovery::processes::{published_inside, Snapshot};
 use crate::scope::replace_file;
 
 /// No listener can have this port, so strict rules pointing to it refuse everyone.
@@ -99,7 +102,10 @@ impl Migration {
                 proxy.set_policy(record.policy());
                 route(record, proxy)
             }
-            (None, None) if record.strict() => redirect::install(record.port(), NO_PROXY, true),
+            (None, None) if record.strict() => {
+                let inside = published_inside(record.port());
+                redirect::install(record.port(), NO_PROXY, true, &inside)
+            }
             (None, None) => redirect::remove(record.port()),
         }
     }
@@ -113,9 +119,11 @@ pub struct Remediator {
     scopes: watch::Receiver<Option<VerifiedScope>>,
     migrations: Mutex<BTreeMap<u16, Migration>>,
     brokered: broadcast::Sender<Brokered>,
+    lost: broadcast::Sender<Lost>,
     reports: watch::Sender<Vec<Observation>>,
     commanded: Notify,
     resumed: watch::Sender<bool>,
+    served_keys: watch::Sender<ServedKeys>,
 }
 
 impl Remediator {
@@ -130,10 +138,19 @@ impl Remediator {
             scopes,
             migrations: Mutex::default(),
             brokered: broadcast::Sender::new(4096),
+            // Losses are rare, and each stands for one or more handshakes.
+            lost: broadcast::Sender::new(256),
             reports: watch::Sender::default(),
             commanded: Notify::new(),
             resumed: watch::Sender::new(false),
+            served_keys: watch::Sender::default(),
         }
+    }
+
+    /// For discovery to tell, from the handshakes it sees, which services keep their key in a
+    /// PKCS#11 module.
+    pub fn served_keys(&self) -> watch::Sender<ServedKeys> {
+        self.served_keys.clone()
     }
 
     /// True once every saved migration has been put back, so a probe sees what clients get.
@@ -144,6 +161,11 @@ impl Remediator {
     /// Every handshake made with any of the proxies, or reported by a shim, from now on.
     pub fn brokered(&self) -> broadcast::Receiver<Brokered> {
         self.brokered.subscribe()
+    }
+
+    /// Handshakes of interposed services that their shims could not tell of, from now on.
+    pub fn lost(&self) -> broadcast::Receiver<Lost> {
+        self.lost.subscribe()
     }
 
     /// Whether each migrated service has what its state promises, renewed every minute and after
@@ -189,9 +211,13 @@ impl Remediator {
                 });
                 relay.follow(interposed);
             }
-            for brokered in relay.read() {
-                // No one may be listening.
+            let (brokered, lost) = relay.read();
+            // No one may be listening.
+            for brokered in brokered {
                 let _ = self.brokered.send(brokered);
+            }
+            for lost in lost {
+                let _ = self.lost.send(lost);
             }
             sleep(RELAY).await;
         }
@@ -546,11 +572,9 @@ impl Remediator {
     async fn stage(&self, host: &ScopeEntry, port: u16, goal: &Goal) -> Result<Record, Error> {
         // Never auto-fixed, whatever the command says: the key could not follow.
         let snapshot = block_in_place(|| Snapshot::take(&Snapshot::default()))?;
-        if snapshot
-            .servers
-            .get(&port)
-            .is_some_and(|s| s.key_in_hardware)
-        {
+        let seen = self.served_keys.borrow().get(&port).copied();
+        let server = snapshot.servers.get(&port);
+        if server.is_some_and(|server| key_in_hardware(server, seen)) {
             return Err(format!("the key on port {port} is held in hardware: plan only").into());
         }
         let loopback = Ipv4Addr::LOCALHOST.into();
@@ -675,7 +699,10 @@ fn state(migrations: &BTreeMap<u16, Migration>, port: u16) -> State {
 fn route(record: &Record, proxy: &Proxy) -> io::Result<()> {
     let strict = record.policy() == Policy::Require;
     match record.diverts() {
-        true => redirect::install(record.port(), proxy.listen(), strict),
+        true => {
+            let inside = published_inside(record.port());
+            redirect::install(record.port(), proxy.listen(), strict, &inside)
+        }
         false => redirect::remove(record.port()),
     }
 }

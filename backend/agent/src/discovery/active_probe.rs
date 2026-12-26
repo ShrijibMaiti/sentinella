@@ -404,6 +404,10 @@ fn certificate_key(der: &[u8]) -> Option<(Primitive, Option<String>)> {
                 "1.3.132.0.34" => "P-384".to_owned(),
                 "1.3.132.0.35" => "P-521".to_owned(),
                 "1.3.132.0.10" => "secp256k1".to_owned(),
+                "1.3.132.0.33" => "P-224".to_owned(),
+                "1.3.36.3.3.2.8.1.1.7" => "brainpoolP256r1".to_owned(),
+                "1.3.36.3.3.2.8.1.1.11" => "brainpoolP384r1".to_owned(),
+                "1.3.36.3.3.2.8.1.1.13" => "brainpoolP512r1".to_owned(),
                 other => other.to_owned(),
             });
             (Primitive::Ecdsa, curve)
