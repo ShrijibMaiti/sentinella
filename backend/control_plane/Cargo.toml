@@ -25,6 +25,7 @@ name = "sentinella-backfill"
 path = "src/bin/backfill.rs"
 
 [dependencies]
+dotenvy = "0.15"
 async-trait = "0.1.89"
 tower-http = { version = "0.7.1", features = ["trace"] }
 aws-lc-rs = "1.20.0"

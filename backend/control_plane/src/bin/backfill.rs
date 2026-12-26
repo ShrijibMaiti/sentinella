@@ -5,6 +5,7 @@ use sentinella_control_plane::store::PgStore;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    gateway::dotenv::load()?;
     tracing_subscriber::fmt::init();
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| "DATABASE_URL must be set (e.g. postgres://user:pass@localhost/sentinella)")?;

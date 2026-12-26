@@ -51,6 +51,7 @@ async fn stop_requested() -> std::io::Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    gateway::dotenv::load()?;
     sentinella_telemetry::init()?;
     gateway::routes::health::initialize_process_start();
 
