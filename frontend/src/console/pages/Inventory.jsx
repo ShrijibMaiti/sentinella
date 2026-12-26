@@ -48,7 +48,6 @@ function ExportBar() {
   }
   return (
     <>
-      <span className="font-mono text-[11px] text-faint">CycloneDX export is provisional</span>
       <button type="button" onClick={download} disabled={state.busy} className={secondaryButton}>
         <Download aria-hidden="true" className="size-3.5" />
         {state.busy ? 'Preparing…' : 'Download CBOM'}
