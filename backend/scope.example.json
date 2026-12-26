@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "issued_at": "2027-01-04T09:00:00Z",
+  "expires_at": "2027-02-01T09:00:00Z",
+  "hosts": [
+    {
+      "host_id": "6f1d2c8e-3b0a-4c9e-9a51-2e7b8d4f0c13",
+      "fqdn": "web01.example.internal",
+      "subnet": "10.20.0.0/24",
+      "addresses": ["10.20.0.11"],
+      "services": [
+        { "port": 443, "proto": "tcp" },
+        { "port": 8443, "proto": "tcp" }
+      ],
+      "scan_paths": ["/etc/ssl", "/etc/nginx", "/usr/sbin", "/usr/lib/x86_64-linux-gnu"]
+    },
+    {
+      "host_id": "b4e7a019-58d2-4f6b-8c3e-91a0d7e25f48",
+      "fqdn": "db01.example.internal",
+      "subnet": "10.20.0.0/24",
+      "addresses": ["10.20.0.21"],
+      "services": [{ "port": 5432, "proto": "tcp" }],
+      "scan_paths": []
+    }
+  ]
+}

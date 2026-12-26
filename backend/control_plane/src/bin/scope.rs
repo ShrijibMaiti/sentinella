@@ -6,12 +6,24 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
+use chrono::Utc;
 use prost::Message;
 use sentinella_crypto::{scope::VerifiedScope, signing::SigningKey};
 use sentinella_proto::v1;
 use sentinella_types::scope::SignedScope;
 
-fn main() -> Result<(), Box<dyn Error>> {
+// The message, not the error's debug form that returning it from main would print.
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
@@ -41,11 +53,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 signature,
             };
             let scope = VerifiedScope::verify(signed, &key.public_key())?;
+            let manifest = scope.manifest();
+            // Every agent would refuse it, so it is better refused here.
+            if manifest.expires_at <= manifest.issued_at || manifest.expires_at <= Utc::now() {
+                return Err(format!(
+                    "{manifest_file} expires at {}, which is already past or before it is issued",
+                    manifest.expires_at
+                )
+                .into());
+            }
             fs::write(
                 signed_file,
                 v1::SignedScope::from(scope.signed().clone()).encode_to_vec(),
             )?;
-            let manifest = scope.manifest();
             println!(
                 "signed scope v{}: {} host(s), expires {}",
                 manifest.version,

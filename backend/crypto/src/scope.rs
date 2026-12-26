@@ -18,6 +18,8 @@ pub enum ScopeError {
     BadSignature,
     Malformed(String),
     DuplicateHost(Uuid),
+    /// Two hosts with one name: a certificate for it would match both, so neither could connect.
+    DuplicateName(String),
 }
 
 impl std::fmt::Display for ScopeError {
@@ -26,6 +28,7 @@ impl std::fmt::Display for ScopeError {
             Self::BadSignature => f.write_str("scope manifest signature is invalid"),
             Self::Malformed(reason) => write!(f, "scope manifest is malformed: {reason}"),
             Self::DuplicateHost(id) => write!(f, "scope manifest lists host {id} twice"),
+            Self::DuplicateName(name) => write!(f, "scope manifest lists two hosts named {name}"),
         }
     }
 }
@@ -64,10 +67,14 @@ impl VerifiedScope {
             .map_err(|_| ScopeError::BadSignature)?;
         let manifest: ScopeManifest = serde_json::from_slice(&signed.manifest)
             .map_err(|e| ScopeError::Malformed(e.to_string()))?;
-        let mut seen = HashSet::new();
+        let (mut ids, mut names) = (HashSet::new(), HashSet::new());
         for host in &manifest.hosts {
-            if !seen.insert(host.host_id) {
+            if !ids.insert(host.host_id) {
                 return Err(ScopeError::DuplicateHost(host.host_id));
+            }
+            // Names are matched as DNS does, without regard to case.
+            if !names.insert(host.fqdn.to_ascii_lowercase()) {
+                return Err(ScopeError::DuplicateName(host.fqdn.clone()));
             }
         }
         Ok(Self { signed, manifest })
@@ -200,6 +207,8 @@ mod tests {
         assert_eq!(tampered, ScopeError::BadSignature);
         let duplicate = verify(vec![host(1, "a.test"), host(1, "b.test")]).unwrap_err();
         assert_eq!(duplicate, ScopeError::DuplicateHost(Uuid::from_u128(1)));
+        let named_twice = verify(vec![host(1, "a.test"), host(2, "A.test")]).unwrap_err();
+        assert_eq!(named_twice, ScopeError::DuplicateName("A.test".into()));
     }
 
     #[test]
