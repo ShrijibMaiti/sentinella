@@ -29,24 +29,49 @@ export function primitiveState(name) {
 
 const worst = (levels) => RISKS.find((r) => levels.includes(r)) ?? null
 
-/** One row per service, newest connection data first. Any argument may still be loading (undefined). */
+const STRENGTH = { classical: 0, hybrid: 1, pqc: 2 }
+// Agents probe every hour, so a client not seen for two hours before the newest has gone.
+const CURRENT_MS = 2 * 60 * 60 * 1000
+
+/**
+ * The weakest `field` among a service's current clients, newest first, and how many of them get it:
+ * a client that reaches the service another way, such as over a container network past its proxy,
+ * shows here rather than hiding behind the newest one.
+ */
+function weakest(edges, field) {
+  const seen = edges.filter((e) => e[field])
+  if (!seen.length) return { value: null, clients: 0, of: 0 }
+  const newest = Date.parse(seen[0].last_seen)
+  const current = seen.filter((e) => newest - Date.parse(e.last_seen) <= CURRENT_MS)
+  const strength = (e) => STRENGTH[primitiveState(e[field])]
+  const lowest = Math.min(...current.map(strength))
+  const weak = current.filter((e) => strength(e) === lowest)
+  return { value: weak[0][field], clients: weak.length, of: current.length }
+}
+
+/** One row per service, its weakest current connection first. Any argument may still be loading (undefined). */
 export function serviceRows(estate = [], findings = [], graph, remediations = []) {
   const edges = [...(graph?.edges ?? [])].sort((a, b) => Date.parse(b.last_seen) - Date.parse(a.last_seen))
   return estate.flatMap((host) =>
     host.services.map((service) => {
-      const own = findings.filter((f) => f.service_id === service.id)
-      const edge = edges.find((e) => e.to_service_id === service.id)
+      const found = findings.filter((f) => f.service_id === service.id)
+      const own = edges.filter((e) => e.to_service_id === service.id)
+      const group = weakest(own, 'group')
+      const sigalg = weakest(own, 'sigalg')
       const open = remediations.find((r) => r.service_id === service.id && !r.closed_at)
       return {
         ...service,
         fqdn: host.fqdn,
         name: `${host.fqdn}:${service.port}`,
         howFound: host.how_found ?? [],
-        group: edge?.group ?? null,
-        sigalg: edge?.sigalg ?? null,
-        risk: worst(own.map((f) => f.risk_level)),
-        classes: [...new Set(own.map((f) => f.remediation_class).filter(Boolean))],
-        findings: own,
+        group: group.value,
+        sigalg: sigalg.value,
+        // How many current clients get that, of how many.
+        groupClients: [group.clients, group.of],
+        sigalgClients: [sigalg.clients, sigalg.of],
+        risk: worst(found.map((f) => f.risk_level)),
+        classes: [...new Set(found.map((f) => f.remediation_class).filter(Boolean))],
+        findings: found,
         remediation: open ?? null,
         lifecycle: open?.state ?? 'discovered',
       }

@@ -4,20 +4,25 @@ services:
   nginx-rsa2048:
     build: ./nginx-rsa2048
     ports: ["127.0.0.1:8443:8443"]
+    restart: unless-stopped
   java-jks:
     build: ./java-jks
     ports: ["127.0.0.1:8444:8443"]
+    restart: unless-stopped
   go-static:
     build: ./go-static
     ports: ["127.0.0.1:8445:8443"]
+    restart: unless-stopped
   mbedtls-iot:
     build: ./mbedtls-iot
     init: true
     ports: ["127.0.0.1:8446:8443"]
+    restart: unless-stopped
   softhsm:
     build: ./softhsm
     init: true
     ports: ["127.0.0.1:8447:8443"]
+    restart: unless-stopped
   # One request every few seconds through nginx to each of the others, to have traffic to observe.
   traffic:
     image: curlimages/curl:8.17.0

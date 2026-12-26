@@ -12,7 +12,6 @@ use sentinella_types::remediation::Protection;
 use sentinella_types::scope::{ScopeEntry, ScopeManifest};
 use sentinella_types::service::{GraphEdge, LinkType, Proto, Service};
 use tonic::async_trait;
-use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::authorizer::Authorizer;
@@ -43,21 +42,6 @@ pub enum Discovery {
 pub trait Store: Send + Sync + 'static {
     /// Must return only once the discovery is safely stored: the agent then forgets it.
     async fn record(&self, discovery: Discovery) -> Result<(), Error>;
-}
-
-// shortcut: discoveries are only logged. Replace with the Postgres data layer once it lands;
-// agents rescan every hour, so it fills up by itself.
-pub struct LogStore;
-
-#[async_trait]
-impl Store for LogStore {
-    async fn record(&self, discovery: Discovery) -> Result<(), Error> {
-        match discovery {
-            Discovery::Protection(p) if p.problem.is_some() => warn!(?p, "protection lost"),
-            discovery => info!(?discovery, "discovered"),
-        }
-        Ok(())
-    }
 }
 
 /// Accepts an observation from `agent` only if it is well formed and about something in scope.

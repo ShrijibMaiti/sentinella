@@ -115,6 +115,7 @@ pub struct Remediator {
     brokered: broadcast::Sender<Brokered>,
     reports: watch::Sender<Vec<Observation>>,
     commanded: Notify,
+    resumed: watch::Sender<bool>,
 }
 
 impl Remediator {
@@ -131,7 +132,13 @@ impl Remediator {
             brokered: broadcast::Sender::new(4096),
             reports: watch::Sender::default(),
             commanded: Notify::new(),
+            resumed: watch::Sender::new(false),
         }
+    }
+
+    /// True once every saved migration has been put back, so a probe sees what clients get.
+    pub fn resumed(&self) -> watch::Receiver<bool> {
+        self.resumed.subscribe()
     }
 
     /// Every handshake made with any of the proxies, or reported by a shim, from now on.
@@ -217,6 +224,7 @@ impl Remediator {
             }
 
             self.reports.send_replace(reports);
+            self.resumed.send_replace(true);
             drop(migrations);
 
             if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {

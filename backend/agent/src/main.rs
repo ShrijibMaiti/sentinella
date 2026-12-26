@@ -135,6 +135,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let reports = remediator.reports();
     let mut report_shutdown_rx = shutdown_rx.clone();
     let report_client = client.clone();
+    let mut resumed = remediator.resumed();
 
     let discovery_task = tokio::spawn(async move {
         tokio::join!(
@@ -145,7 +146,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         _ = report_protection(report_client, reports) => {}
                 }
             },
-            discovery::run(receiver, certificate, client),
+            async move {
+                // Probing a service before its proxy is back would report it refusing everyone.
+                if resumed.wait_for(|done| *done).await.is_ok() {
+                    discovery::run(receiver, certificate, client).await;
+                }
+            },
         );
     });
     tokio::pin!(remediation);

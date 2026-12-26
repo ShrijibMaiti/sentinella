@@ -34,6 +34,18 @@ test('joins hosts, findings, the newest edge and the open remediation per servic
   expect(cryptoShare([a, b])).toEqual({ classical: 1, hybrid: 1, pqc: 0 })
 })
 
+test('shows the weakest crypto a current client gets, and how many get it', () => {
+  const edges = [
+    // Through the proxy, and from a container that reaches the service directly.
+    { to_service_id: 'a', group: 'X25519MLKEM768', sigalg: 'mldsa65', last_seen: '2026-01-02T01:00:00Z' },
+    { to_service_id: 'a', group: 'X25519', sigalg: 'ecdsa_secp384r1_sha384', last_seen: '2026-01-02T00:30:00Z' },
+    // Before the migration, long gone.
+    { to_service_id: 'a', group: 'secp384r1', sigalg: 'ecdsa_secp384r1_sha384', last_seen: '2026-01-01T00:00:00Z' },
+  ]
+  const [a] = serviceRows(estate, [], { edges })
+  expect(a).toMatchObject({ group: 'X25519', groupClients: [1, 2], sigalg: 'ecdsa_secp384r1_sha384', sigalgClients: [1, 2] })
+})
+
 test('still renders while resources load', () => {
   expect(serviceRows(undefined, undefined, undefined, undefined)).toEqual([])
   expect(serviceRows(estate)[0].lifecycle).toBe('discovered')

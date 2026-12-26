@@ -1,16 +1,12 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { createContext, use, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { openStream } from '../api/stream.js'
+import { Live } from './liveContext.js'
 
 const WINDOW = 300_000
 // shortcut: keeps at most this many events in memory; past it the oldest go first, so a rate
 // above ~65/s shortens the 5-minute window. Server-side rollups when estates get that busy.
 const CAP = 20_000
-
-const Live = createContext(null)
-
-/** `{ events, now, status, paused, setPaused, lastEventAt }` for the last five minutes of handshakes. */
-export const useLive = () => use(Live)
 
 export function LiveProvider({ children }) {
   const queryClient = useQueryClient()
