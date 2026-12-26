@@ -14,8 +14,9 @@ pretend fix.
 ![PQC](https://img.shields.io/badge/PQC-X25519MLKEM768%20%C2%B7%20ML--DSA--65-2eb88a)
 
 > **Status: in development.** Discovery, both remediations, the lifecycle with rollback, and the
-> signed scope are built and tested. The operator console is built; the inventory store and the
-> ledger it reads from are not finished yet. See [Status](#status).
+> signed scope are built and tested. The operator console reads the stored estate, and its
+> commands reach agents and are recorded on a signed ledger. CBOM export is not finished yet. See
+> [Status](#status).
 
 ---
 
@@ -77,7 +78,8 @@ flowchart LR
 
    Each step forward makes real connections, one modern and one classical, before it counts. If a
    step fails, the previous state is restored. You can go back to any earlier state directly until a
-   person marks the service `non_downgradable`. From then on, classical handshakes are refused.
+   person marks the service `non_downgradable`. From then on, classical handshakes are refused, and
+   going back first takes allowing classical clients again, which is a command of its own.
 
 4. **Stay in scope.** Agents act only on hosts and services listed in a **scope manifest** that
    carries valid **Ed25519 and ML-DSA-65** signatures over its exact bytes. The agent checks, in
@@ -96,13 +98,14 @@ flowchart LR
 | Control plane ↔ agent mTLS, post-quantum only | ✅ Built and tested |
 | ML-KEM-768 and ML-DSA-65 checked against NIST's FIPS 203/204 vectors | ✅ In CI |
 | Landing page | ✅ Built |
-| Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read through a store interface that serves sample data until the inventory store implements it. Sign-in has test accounts only |
+| Gateway REST API and live stream | ✅ Runs inside the control plane; the stream carries real handshakes. Other routes read what the control plane stores in Postgres; findings come a page at a time, and coverage counts the hosts in scope seen in the last two hours. Operators sign in with Argon2id passwords, and sessions survive a restart |
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
-| CBOM (CycloneDX) export, and the console reading the stored inventory | 🚧 In development |
-| Signed, append-only ledger with inclusion proofs | 🚧 In development |
-| Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | 🚧 In development; `/api/health` reports liveness only |
-| Operator console | 🚧 Built; live handshakes are real, other views show the gateway's sample data until the inventory store lands, and the ledger view waits on ledger storage |
+| CBOM (CycloneDX) export | 🚧 In development |
+| Signed, append-only ledger with inclusion proofs | ✅ Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself, against a key it can be built to pin |
+| Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | ✅ `/api/health` checks handshake success and latency against the SLO, with the services in breach for signed-in users. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export a span per brokered handshake, at INFO level |
+| Operator console | ✅ Built: every view reads the real estate. Each stored finding opens a remediation of its service, or a plan item when no agent can fix it, and commands act on those |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
+| Migration orchestrator (Temporal workflows that move each service through its lifecycle) | ✅ Built and tested: stage, promote, rollback and the non-downgradable setting each run as a workflow that gives the agent the command, then records its answer in Postgres, on the ledger and on the live stream. One command per remediation at a time, and one cut off by a restart is finished by the next control plane |
 
 ## Repository
 
@@ -127,6 +130,7 @@ frontend/                landing page and operator console (Vite, React 19, Tail
 - Rust 1.100.1 (the version CI pins), clang, `libbpf-dev`, `protobuf-compiler`, `nftables`, `iproute2`.
 - **OpenSSL 3.5 or newer**, for ML-DSA and `X25519MLKEM768`.
 - PostgreSQL 15 or newer, for the control plane's store. The Docker command below works.
+- The [Temporal CLI](https://docs.temporal.io/cli), whose dev server carries out commands to agents.
 - Docker with Compose, for the testbed.
 - Node 26, for the frontend.
 - Root, for eBPF and the proxy. Without root the agent warns and uses the other discovery methods.
@@ -161,15 +165,19 @@ cd backend
 
 ```bash
 # once: a local database. The control plane runs its migrations and fills in the scope at startup.
-docker run -d --name sentinella-db -e POSTGRES_PASSWORD=sentinella -e POSTGRES_DB=sentinella \
+docker run -d --name sentinella-db --restart unless-stopped \
+  -e POSTGRES_PASSWORD=sentinella -e POSTGRES_DB=sentinella \
   -p 127.0.0.1:5432:5432 postgres:17
 
-# terminal 1: agents connect on :7443, the console API listens on :3000
+# terminal 1: Temporal, which the control plane gives commands to agents through
+temporal server start-dev
+
+# terminal 2: agents connect on :7443, the console API listens on :3000
 export DATABASE_URL=postgres://postgres:sentinella@127.0.0.1:5432/sentinella
 SENTINELLA_DEV_LOGINS=1 cargo run -p sentinella-control-plane --bin sentinella-control-plane -- \
   .dev/control-plane 127.0.0.1:7443 127.0.0.1:3000 http://localhost:5173
 
-# terminal 2: as root, so the agent sees live traffic and can run proxies
+# terminal 3: as root, so the agent sees live traffic and can run proxies
 cargo build && sudo target/debug/sentinella-agent .dev/agent https://localhost:7443
 ```
 
@@ -181,7 +189,8 @@ cargo run -p sentinella-control-plane --bin sentinella-remediate -- \
 ```
 
 Repeat with the next pair of states (`staged hybrid` and so on), or name an earlier state as `<to>` to
-go back. Add `--non-downgradable` to refuse classical handshakes from then on.
+go back. Add `--non-downgradable` to refuse classical handshakes from then on. This tool talks to the
+agent directly, so its commands are not recorded on the ledger; the console's are.
 
 ### 5. Frontend
 
@@ -191,8 +200,31 @@ npm ci
 npm run dev                      # http://localhost:5173, /api forwarded to the gateway on :3000
 ```
 
+To pin the ledger's key, set `VITE_LEDGER_KEY_SHA256` to the `ledger_key` in the control plane's
+`control plane ready` line, before `npm run dev` or `npm run build`. Without it, the Ledger page shows
+the key's fingerprint for you to compare.
+
 The console is at http://localhost:5173/app. With `SENTINELLA_DEV_LOGINS=1` set on the control plane, sign in
-as `viewer`, `operator` or `admin`, each with the password `<name>-dev-pw`.
+as `viewer`, `operator` or `admin`, each with the password `<name>-dev-pw`. Without it, add the people who
+may sign in, each a `viewer`, `operator` or `admin`:
+
+```bash
+cargo run -p sentinella-control-plane --bin sentinella-operator -- <username> operator
+```
+
+### 6. The demo
+
+With all of the above running, this takes one proxied testbed service from classical to hybrid to
+refusing classical clients through the console's API, checks each step with `openssl`, and then
+checks every ledger entry with the console's own code:
+
+```bash
+backend/scripts/demo.sh 8445           # any proxied port; it must be at discovered
+backend/scripts/demo.sh 8445 --reset   # allow classical clients again, back to discovered
+```
+
+Set `VITE_LEDGER_KEY_SHA256` for it as for the console, and the ledger check trusts no other key.
+`frontend/scripts/verify-ledger.mjs` does that check on its own, given an access token.
 
 ## Tests
 
@@ -206,7 +238,8 @@ cargo test -p sentinella-agent --test ebpf --no-run   # then: sudo <the path it 
 cd ../frontend && npm run lint && npm test && npm run build
 ```
 
-CI runs all of it on every pull request, in a privileged Ubuntu 26.04 container with OpenSSL 3.5. The
+The orchestrator's test starts a Temporal dev server, downloading the CLI (about 120 MB) on its first
+run. CI runs all of it on every pull request, in a privileged Ubuntu 26.04 container with OpenSSL 3.5. The
 proxy's tests create network namespaces, and the eBPF test needs root. Workflow actions are pinned by
 commit.
 
@@ -232,9 +265,21 @@ The eBPF probe only reads memory. It cannot change or block a connection.
   exchange and ML-DSA-65 certificates.
 - **Downgrades are explicit.** Only a failure caused by the service can trigger an automatic
   rollback, and never on a `non_downgradable` service.
+- **Every command is on the record.** Each command an agent answers goes on a signed, append-only
+  ledger with the operator who sent it, and the console checks each entry's proof and both
+  signatures itself. Build it with `VITE_LEDGER_KEY_SHA256` set to the `ledger_key` the control
+  plane logs at startup, and it checks against no other key, so a gateway can't vouch for itself.
 - **Lost protection is reported.** Each minute the agent re-checks every service in `staged` or
   later and reports any it can no longer protect. A service that hasn't been reported for three
   minutes also counts as a problem.
+- **A service that refuses classical clients fails closed.** If its agent stops, the firewall rules
+  stay and refuse every client until the agent is back, rather than let classical clients through.
+  The rules live in the kernel, so after the host restarts they are gone until the agent starts:
+  run the agent at boot, before the services it protects take traffic.
+- **The proxy covers connections to the host's port.** A client that reaches the service another
+  way, such as a container on the same Docker network, gets the service's own TLS. The Estate shows
+  the weakest crypto any current client gets, and a service that refuses classical clients is
+  flagged when one still gets through.
 - **No secrets in Git.** Keys for development and the testbed are generated locally and ignored.
 
 ## Documentation

@@ -7,7 +7,8 @@ use aws_lc_rs::signature::{
 };
 use sentinella_types::scope::DualSignature;
 
-const ED25519_LEN: usize = 32;
+/// The raw Ed25519 public key comes first in a `PublicKey`; the ML-DSA-65 key follows.
+pub const ED25519_LEN: usize = 32;
 const ML_DSA_65_LEN: usize = 1952;
 
 pub struct SigningKey {

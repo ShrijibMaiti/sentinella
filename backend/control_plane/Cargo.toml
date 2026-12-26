@@ -17,18 +17,16 @@ name = "sentinella-remediate"
 path = "src/bin/remediate.rs"
 
 [[bin]]
+name = "sentinella-operator"
+path = "src/bin/operator.rs"
+
+[[bin]]
 name = "sentinella-backfill"
 path = "src/bin/backfill.rs"
 
-[[bin]]
-name = "sentinella-orchestrator-worker"
-path = "src/bin/orchestrator_worker.rs"
-
-[[bin]]
-name = "sentinella-orchestrator-start"
-path = "src/bin/orchestrator_start.rs"
-
 [dependencies]
+async-trait = "0.1.89"
+tower-http = { version = "0.7.1", features = ["trace"] }
 aws-lc-rs = "1.20.0"
 axum = "0.8.9"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
@@ -37,10 +35,11 @@ prost = "0.14.6"
 sentinella-crypto = { version = "0.1.0", path = "../crypto" }
 sentinella-proto = { version = "0.1.0", path = "../shared/proto" }
 sentinella-types = { version = "0.1.0", path = "../shared/types" }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-stream = "0.1.19"
 tonic = { version = "0.14.11", features = ["tls-aws-lc"] }
 tracing = "0.1.45"
+sentinella-telemetry = { path = "../shared/telemetry" }
 tracing-subscriber = "0.3.24"
 uuid = { version = "1.29.3", features = ["v4"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "macros", "migrate"] }
@@ -51,4 +50,10 @@ temporalio-workflow = "=1.4.0"
 temporalio-common = "=1.4.0"
 anyhow = "1"
 futures = "0.3"
+hex = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+# A Temporal dev server for the tests.
+temporalio-sdk = { version = "=1.4.0", features = ["testing"] }

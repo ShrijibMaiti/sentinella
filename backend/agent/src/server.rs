@@ -3,6 +3,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use sentinella_crypto::install_pqc_only;
 use sentinella_crypto::scope::is_issued_to;
 use sentinella_proto::v1::agent_server::{Agent, AgentServer};
@@ -10,9 +11,10 @@ use sentinella_proto::v1::{
     self, HandshakeEvent, RemediationCmd, RemediationResult, ServiceKey, StreamHandshakesRequest,
 };
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::Stream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
@@ -26,6 +28,7 @@ struct Service {
     /// Name in the control plane's certificate. Other agents have certificates from the same CA.
     control_plane: String,
     remediator: Arc<Remediator>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl Service {
@@ -64,21 +67,40 @@ impl Agent for Service {
     ) -> Result<Response<Self::StreamHandshakesStream>, Status> {
         self.check_caller(&request)?;
         let remediator = self.remediator.clone();
+        let host_id = remediator
+            .host_id()
+            .ok_or_else(|| Status::internal("agent host ID is unavailable"))?;
         let events =
-            BroadcastStream::new(remediator.brokered()).filter_map(move |item| match item {
-                Ok(brokered) => Some(Ok(event(brokered, remediator.host_id()?))),
-                Err(BroadcastStreamRecvError::Lagged(missed)) => {
-                    warn!(
-                        missed,
-                        "the control plane reads too slowly, skipping handshakes"
-                    );
+            BroadcastStream::new(remediator.brokered()).scan(false, move |terminated, item| {
+                let output = if *terminated {
                     None
-                }
+                } else {
+                    Some(match item {
+                        Ok(brokered) => Ok(event(brokered, host_id)),
+                        Err(BroadcastStreamRecvError::Lagged(missed)) => {
+                            warn!(
+                                missed,
+                                "the control plane reads too slowly; terminating handshake stream"
+                            );
+                            *terminated = true;
+                            Err(Status::data_loss(format!(
+                                "agent dropped {missed} handshake events"
+                            )))
+                        }
+                    })
+                };
+
+                std::future::ready(output)
             });
-        Ok(Response::new(Box::pin(events)))
+
+        // Serving stops only once every call has ended, and this one would not otherwise.
+        let mut shutdown = self.shutdown.clone();
+        let stopping = async move {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+        };
+        Ok(Response::new(Box::pin(events.take_until(stopping))))
     }
 }
-
 fn event(brokered: Brokered, host_id: uuid::Uuid) -> HandshakeEvent {
     HandshakeEvent {
         service: Some(ServiceKey {
@@ -97,22 +119,30 @@ fn event(brokered: Brokered, host_id: uuid::Uuid) -> HandshakeEvent {
     }
 }
 
-/// Serves until the process ends.
+/// Serves until the shutdown signal is received.
 pub async fn serve(
     listener: TcpListener,
     ca: Certificate,
     identity: Identity,
     control_plane: String,
     remediator: Arc<Remediator>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), tonic::transport::Error> {
     install_pqc_only();
+
     let service = Service {
         control_plane,
         remediator,
+        shutdown: shutdown.clone(),
     };
+
     Server::builder()
         .tls_config(ServerTlsConfig::new().identity(identity).client_ca_root(ca))?
         .add_service(AgentServer::new(service))
-        .serve_with_incoming(TcpIncoming::from(listener))
+        .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
+            if !*shutdown.borrow() {
+                let _ = shutdown.changed().await;
+            }
+        })
         .await
 }

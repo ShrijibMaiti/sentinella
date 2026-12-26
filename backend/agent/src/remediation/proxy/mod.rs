@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 use tokio::time::{interval, sleep, timeout};
 use tokio_rustls::{client, server, LazyConfigAcceptor, StartHandshake};
+use tracing::Instrument;
 use tracing::{debug, info, warn};
 
 pub use self::reoriginate::Policy;
@@ -254,19 +255,34 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
 async fn broker(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let started = Instant::now();
     let port = shared.service.port();
+
     // The service sees the client's own address, so that it neither takes a stranger for a local
     // program nor logs the wrong one. Only this host's programs can come undiverted.
     let (to, from) = match client.local_addr() {
         Ok(wanted) if wanted.port() == port => (wanted, Some(peer)),
         _ => (shared.service, None),
     };
+
     if let Err(error) = client.set_nodelay(true).and_then(|()| keep_alive(&client)) {
         debug!(port, %peer, %error, "client is gone already");
         return;
     }
+
+    let handshake_span = tracing::info_span!(
+        "tls.handshake",
+        peer = %peer,
+        port,
+        handshake.success = tracing::field::Empty,
+        handshake.latency_us = tracing::field::Empty,
+    );
+
     let hello = LazyConfigAcceptor::new(Acceptor::default(), client);
+
     // Port scans and health checks that never start a handshake do not count as failed ones.
-    let Ok(Ok(start)) = timeout(HANDSHAKE_TIMEOUT, hello).await else {
+    let Ok(Ok(start)) = timeout(HANDSHAKE_TIMEOUT, hello)
+        .instrument(handshake_span.clone())
+        .await
+    else {
         debug!(port, %peer, "not a TLS client");
         return;
     };
@@ -276,6 +292,7 @@ async fn broker(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let schemes = hello.signature_schemes();
     let probe = schemes.contains(&SignatureScheme::Unknown(PROBE_MARK));
     let refused = settings.policy == Policy::Require && !offers_hybrid(&hello);
+
     let mut brokered = Brokered {
         port,
         failure: None,
@@ -283,42 +300,67 @@ async fn broker(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         sigalg: None,
         latency: Duration::ZERO,
     };
-    let result = match refused {
-        true => {
-            let error = refuse(start, &settings, &shared.outer).await;
-            Err((HandshakeFailure::Refused, error))
+
+    // Instrument only the TLS handshake operation, never the forwarded connection.
+    let result = async {
+        match refused {
+            true => {
+                let error = refuse(start, &settings, &shared.outer).await;
+                Err((HandshakeFailure::Refused, error))
+            }
+            false => join(start, to, from, &settings, &shared.outer).await,
         }
-        false => join(start, to, from, &settings, &shared.outer).await,
-    };
+    }
+    .instrument(handshake_span.clone())
+    .await;
+
     brokered.latency = started.elapsed();
+
+    handshake_span.record("handshake.success", result.is_ok());
+    handshake_span.record(
+        "handshake.latency_us",
+        u64::try_from(brokered.latency.as_micros()).unwrap_or(u64::MAX),
+    );
+    drop(handshake_span);
+
     let (mut client, mut service, sigalg) = match result {
         Ok(joined) => joined,
+
         Err((_, error)) if probe => {
             debug!(port, %peer, %error, "refused a probe");
             return;
         }
+
         Err((failure, error)) => {
             let strict = settings.policy == Policy::Require;
+
             let failure = match failure {
                 // It listed the group but not TLS 1.3, which the group needs.
                 HandshakeFailure::Client if strict && nothing_in_common(&error) => {
                     HandshakeFailure::Refused
                 }
+
                 // The service may just not have the name or protocol this client asked for.
                 HandshakeFailure::Service if works(to, &settings).await => HandshakeFailure::Client,
+
                 failure => failure,
             };
+
             warn!(port, %peer, %failure, %error, "handshake failed");
             brokered.failure = Some(failure);
+
             // No one may be listening.
             let _ = shared.brokered.send(brokered);
             return;
         }
     };
+
     let tls = client.get_ref().1;
     brokered.group = tls.negotiated_key_exchange_group().map(|g| g.name());
     brokered.sigalg = sigalg.filter(|_| tls.handshake_kind() != Some(HandshakeKind::Resumed));
+
     debug!(?brokered, %peer, "connected");
+
     if !probe {
         let _ = shared.brokered.send(brokered);
     }

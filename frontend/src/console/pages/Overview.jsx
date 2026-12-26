@@ -2,10 +2,9 @@ import { Activity, BookLock, GitPullRequestArrow } from 'lucide-react'
 import { Link } from 'react-router'
 import { LIFECYCLE, RISKS, STATE_LABEL, cryptoShare, cryptoState, riskCounts, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
-import { summarize } from '../../lib/handshakes.js'
 import { HandshakeChart, ShareBar } from '../charts.jsx'
 import { useCoverage, useEstate, useFindings, useGraph, useLedger, useRemediations } from '../data.js'
-import { useLive } from '../live.jsx'
+import { useHandshakes, useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, Skeleton, StateChip, Well } from '../ui.jsx'
 
 function Cell({ label, to, children }) {
@@ -29,7 +28,7 @@ const Figure = ({ children }) => <p className="font-mono text-2xl font-medium tr
 function StateStrip() {
   const coverage = useCoverage()
   const estate = useEstate()
-  const findings = useFindings()
+  const findings = useFindings({ complete: true })
   const graph = useGraph()
   const remediations = useRemediations()
   const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
@@ -44,7 +43,7 @@ function StateStrip() {
             <>
               <Figure>{percent(c.coverage_pct / 100)}</Figure>
               <p className="font-mono text-[11px] text-muted">
-                {c.covered_assets} of {c.total_assets} hosts seen by at least one method
+                {c.covered_assets} of {c.total_assets} hosts in scope seen in the last two hours
                 {c.blind_spots.length > 0 && `, ${c.blind_spots.length} blind`}
               </p>
             </>
@@ -55,7 +54,7 @@ function StateStrip() {
         <Loaded query={findings} rows={2}>
           {() => (
             <>
-              <Figure>{findings.all.length}</Figure>
+              <Figure>{findings.total}</Figure>
               <p className="flex flex-wrap gap-x-3 font-mono text-[11px] text-muted">
                 {[...RISKS, 'unscored'].map((r) => (
                   <span key={r}>
@@ -83,7 +82,7 @@ function StateStrip() {
             <>
               <Figure>{open.length}</Figure>
               <p className="flex flex-wrap gap-x-3 font-mono text-[11px] text-muted">
-                {LIFECYCLE.slice(1).map((s) => (
+                {LIFECYCLE.map((s) => (
                   <span key={s}>
                     <span className="text-ink tabular-nums">{open.filter((r) => r.state === s).length}</span> {STATE_LABEL[s]}
                   </span>
@@ -98,8 +97,8 @@ function StateStrip() {
 }
 
 function Handshakes() {
-  const { events, now, status } = useLive()
-  const s = summarize(events)
+  const { status } = useLive()
+  const s = useHandshakes()
   return (
     <Node icon={Activity} title="Live handshakes" aside="last 5 minutes · from agents" bodyClassName="space-y-4 p-4">
       <dl className="grid grid-cols-2 gap-px overflow-hidden rounded bg-line sm:grid-cols-4">
@@ -115,7 +114,7 @@ function Handshakes() {
           </div>
         ))}
       </dl>
-      <HandshakeChart events={events} now={now} />
+      <HandshakeChart series={s.series} />
       {s.total === 0 && (
         <p className="text-sm leading-relaxed text-muted">
           {status === 'paused'
@@ -166,8 +165,10 @@ function Ledger() {
       ) : ledger.data.items?.length ? (
         ledger.data.items.slice(0, 5).map((entry) => (
           <Well key={entry.id}>
-            <span className="text-faint">#{entry.leaf_index}</span>
-            <span className="truncate">{entry.remediation_id}</span>
+            <span className="text-faint">#{entry.index}</span>
+            <span className="truncate">
+                      {STATE_LABEL[entry.event.from]} → {STATE_LABEL[entry.event.to]}
+                    </span>
             <span className="ml-auto text-faint">{ago(entry.recorded_at)}</span>
           </Well>
         ))

@@ -21,6 +21,8 @@ issue control-plane localhost
 issue agent agent.dev.test
 # Encrypts the console's access and refresh tokens.
 head -c 32 /dev/urandom > .dev/control-plane/gateway.key
+# Signs the ledger's tree heads, with both Ed25519 and ML-DSA-65.
+head -c 64 /dev/urandom > .dev/control-plane/ledger.seed
 
 # What the proxy shows to clients of the testbed: a classical certificate for those of today, and
 # an ML-DSA one for those that can verify it.

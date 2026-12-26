@@ -4,7 +4,7 @@ import { NavLink, useNavigate } from 'react-router'
 import { logout } from '../api/client.js'
 import { Wordmark } from '../links.jsx'
 import { useSession } from './data.js'
-import { useLive } from './live.jsx'
+import { useLive } from './liveContext.js'
 
 const TABS = [
   ['Overview', '/app', true],
@@ -13,10 +13,6 @@ const TABS = [
   ['Remediation', '/app/remediation'],
   ['Ledger', '/app/ledger'],
 ]
-
-// shortcut: every read route but the stream serves the gateway's built-in fixtures until the
-// inventory store is wired in; set this to false in the same change that wires it.
-const SAMPLE_DATA = true
 
 const STATUS = {
   live: ['Live', 'bg-primary'],
@@ -129,23 +125,10 @@ export default function ConsoleTopBar() {
           </ul>
         </nav>
         <div className="ml-auto flex items-center gap-2">
-          {SAMPLE_DATA && (
-            <span
-              title="Every view but live handshakes shows the gateway's built-in sample data until the inventory store is connected."
-              className="hidden rounded border border-line px-2 py-1 font-mono text-[11px] text-faint lg:inline"
-            >
-              Sample data, except live handshakes
-            </span>
-          )}
           <StreamControl />
           <AccountMenu />
         </div>
       </div>
-      {SAMPLE_DATA && (
-        <p className="border-t border-line px-4 py-1.5 font-mono text-[11px] text-faint lg:hidden">
-          Sample data, except live handshakes
-        </p>
-      )}
     </header>
   )
 }

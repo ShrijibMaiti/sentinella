@@ -1,9 +1,12 @@
 //! Postgres implementation of [`crate::findings::Store`].
 
+use chrono::{DateTime, Utc};
+use sentinella_types::event::MigrationEvent;
 use sentinella_types::finding::Finding;
 use sentinella_types::id::service_id;
-use sentinella_types::remediation::{Protection, RemediationClass, State};
+use sentinella_types::remediation::{Protection, Remediation, RemediationClass, State};
 use sentinella_types::scope::ScopeManifest;
+use sentinella_types::service::Proto;
 use sentinella_types::service::{GraphEdge, Service};
 use sqlx::PgPool;
 use tonic::async_trait;
@@ -18,9 +21,160 @@ pub struct PgStore {
     pool: PgPool,
 }
 
+/// An open remediation, with what an agent needs to carry out a command for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub remediation: Remediation,
+    pub host_id: Uuid,
+    pub port: u16,
+    pub proto: Proto,
+    pub non_downgradable: bool,
+}
+
+type TargetRow = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    DateTime<Utc>,
+    Uuid,
+    i32,
+    String,
+    bool,
+);
+
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    pub async fn target(&self, remediation_id: Uuid) -> Result<Option<Target>, Error> {
+        let row: Option<TargetRow> = sqlx::query_as(
+            "SELECT r.id, r.service_id, r.class, r.state, r.updated_at, s.host_id, s.port, s.proto,
+                    COALESCE(p.non_downgradable, false)
+             FROM remediations r
+             JOIN services s ON s.id = r.service_id
+             LEFT JOIN policy p ON p.service_id = r.service_id
+             WHERE r.id = $1 AND r.closed_at IS NULL",
+        )
+        .bind(remediation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((id, service_id, class, state, updated_at, host_id, port, proto, strict)) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Target {
+            remediation: Remediation {
+                id,
+                service_id,
+                class: class.parse()?,
+                state: state.parse()?,
+                updated_at,
+                closed_at: None,
+            },
+            host_id,
+            port: port.try_into()?,
+            proto: proto.parse()?,
+            non_downgradable: strict,
+        }))
+    }
+
+    /// The service's currently open remediation, if it has one. Read-only lookup;
+    /// does not create or modify anything. (Renamed from `main`'s `open_remediation`
+    /// during the cbom-export merge to avoid colliding with the write-and-return-id
+    /// method of the same name below — see HANDOVER_CBOM_2026-12-26.md.)
+    pub async fn current_remediation(&self, service_id: Uuid) -> Result<Option<Uuid>, Error> {
+        let query = "SELECT id FROM remediations WHERE service_id = $1 AND closed_at IS NULL";
+        let id = sqlx::query_scalar(query).bind(service_id);
+        Ok(id.fetch_optional(&self.pool).await?)
+    }
+
+    /// After an agent answered a command: where it left the service, and the service's policy if
+    /// the command changed it. Safe to repeat.
+    pub async fn record_command(
+        &self,
+        event: &MigrationEvent,
+        policy_changed: bool,
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE remediations SET state = $2, updated_at = $3 WHERE id = $1")
+            .bind(event.remediation_id)
+            .bind(event.to.as_str())
+            .bind(event.at)
+            .execute(&mut *tx)
+            .await?;
+        if policy_changed {
+            sqlx::query(
+                "INSERT INTO policy (service_id, non_downgradable, set_by, set_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (service_id) DO UPDATE SET
+                     non_downgradable = EXCLUDED.non_downgradable,
+                     set_by = EXCLUDED.set_by,
+                     set_at = EXCLUDED.set_at",
+            )
+            .bind(event.service_id)
+            .bind(event.non_downgradable)
+            .bind(&event.actor)
+            .bind(event.at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Opens a new active remediation for a service, or returns the existing
+    /// active one if there already is one (the unique partial index on
+    /// `service_id WHERE closed_at IS NULL` makes this safe to call more than
+    /// once for the same service).
+    pub async fn open_remediation(
+        &self,
+        service_id: Uuid,
+        class: RemediationClass,
+    ) -> Result<Uuid, Error> {
+        let row = sqlx::query!(
+            r#"
+            INSERT INTO remediations (service_id, class)
+            VALUES ($1, $2)
+            ON CONFLICT (service_id) WHERE closed_at IS NULL
+            DO UPDATE SET class = EXCLUDED.class
+            RETURNING id
+            "#,
+            service_id,
+            class.as_str(),
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.id)
+    }
+
+    /// Advances (or rolls back to) a state for an existing remediation.
+    pub async fn update_remediation_state(
+        &self,
+        remediation_id: Uuid,
+        state: State,
+    ) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE remediations SET state = $1, updated_at = now() WHERE id = $2",
+            state.as_str(),
+            remediation_id,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Closes a remediation once it's done (or superseded), freeing the service
+    /// up for a future remediation to open against it.
+    pub async fn close_remediation(&self, remediation_id: Uuid) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE remediations SET closed_at = now() WHERE id = $1",
+            remediation_id,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Seeds `hosts` and `services` from a verified scope manifest, so that every
@@ -92,61 +246,6 @@ impl Store for PgStore {
 }
 
 impl PgStore {
-    /// Opens a new active remediation for a service, or returns the existing
-    /// active one if there already is one (the unique partial index on
-    /// `service_id WHERE closed_at IS NULL` makes this safe to call more than
-    /// once for the same service).
-    pub async fn open_remediation(
-        &self,
-        service_id: Uuid,
-        class: RemediationClass,
-    ) -> Result<Uuid, Error> {
-        let row = sqlx::query!(
-            r#"
-            INSERT INTO remediations (service_id, class)
-            VALUES ($1, $2)
-            ON CONFLICT (service_id) WHERE closed_at IS NULL
-            DO UPDATE SET class = EXCLUDED.class
-            RETURNING id
-            "#,
-            service_id,
-            class.as_str(),
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.id)
-    }
-
-    /// Advances (or rolls back to) a state for an existing remediation.
-    pub async fn update_remediation_state(
-        &self,
-        remediation_id: Uuid,
-        state: State,
-    ) -> Result<(), Error> {
-        sqlx::query!(
-            "UPDATE remediations SET state = $1, updated_at = now() WHERE id = $2",
-            state.as_str(),
-            remediation_id,
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Closes a remediation once it's done (or superseded), freeing the service
-    /// up for a future remediation to open against it.
-    pub async fn close_remediation(&self, remediation_id: Uuid) -> Result<(), Error> {
-        sqlx::query!(
-            "UPDATE remediations SET closed_at = now() WHERE id = $1",
-            remediation_id,
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-}
-
-impl PgStore {
     async fn record_service(&self, s: Service) -> Result<(), Error> {
         sqlx::query!(
             r#"
@@ -210,6 +309,49 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        self.open_work(f.id, f.service_id, remediation_class).await
+    }
+
+    /// Gives a finding that needs fixing somewhere to be tracked: a remediation of its service, or
+    /// a plan item when no agent can fix it. A service has one open remediation; the interposer
+    /// wins over the proxy, as the testbed expects of nginx, but only before it is staged.
+    ///
+    /// This is the automatic path (called from `record_finding`/`backfill_scores`); it is
+    /// separate from, and uses a different upsert than, the explicit `open_remediation(service,
+    /// class)` above, which a caller (e.g. the orchestrator) can invoke directly. Both write to
+    /// the same `remediations` table and respect the same partial unique index, so they can't
+    /// conflict with each other at the data level.
+    async fn open_work(
+        &self,
+        finding: Uuid,
+        service: Option<Uuid>,
+        class: Option<RemediationClass>,
+    ) -> Result<(), Error> {
+        match (class, service) {
+            (None, _) => {}
+            (Some(RemediationClass::Plan), _) | (Some(_), None) => {
+                sqlx::query(
+                    "INSERT INTO plan_items (finding_id) VALUES ($1) \
+                     ON CONFLICT (finding_id) DO NOTHING",
+                )
+                .bind(finding)
+                .execute(&self.pool)
+                .await?;
+            }
+            (Some(class), Some(service)) => {
+                sqlx::query(
+                    "INSERT INTO remediations (service_id, class) VALUES ($1, $2) \
+                     ON CONFLICT (service_id) WHERE closed_at IS NULL DO UPDATE \
+                     SET class = EXCLUDED.class, updated_at = now() \
+                     WHERE remediations.state = 'discovered' AND EXCLUDED.class = 'interposer' \
+                       AND remediations.class <> 'interposer'",
+                )
+                .bind(service)
+                .bind(class.as_str())
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -282,6 +424,8 @@ impl PgStore {
             )
             .execute(&self.pool)
             .await?;
+            self.open_work(finding.id, finding.service_id, remediation_class)
+                .await?;
             scored += 1;
         }
         Ok(scored)
@@ -854,5 +998,121 @@ mod tests {
             .await
             .unwrap();
         assert!(kept_row.in_scope);
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn findings_open_a_remediation_or_a_plan_item(pool: PgPool) {
+        let store = PgStore::new(pool.clone());
+        let host_id = Uuid::new_v4();
+        setup(&pool, host_id).await;
+        let service = |port| Service {
+            id: service_id(host_id, port, Proto::Tcp),
+            host_id,
+            port,
+            proto: Proto::Tcp,
+            link_type: LinkType::Dynamic,
+            tls_library: Some("openssl".into()),
+            tls_library_version: Some("3.5.0".into()),
+            key_in_hardware: false,
+        };
+        let finding = |service: Option<Uuid>, primitive, usage| Finding {
+            id: Uuid::new_v4(),
+            host_id,
+            service_id: service,
+            primitive,
+            parameter: None,
+            usage,
+            location: "test".into(),
+            how_found: HowFound::ActiveProbe,
+            risk_level: None,
+            remediation_class: None,
+        };
+        let record = |f: Finding| store.record(Discovery::Finding(f));
+        let open = |service: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let query = "SELECT class, state FROM remediations WHERE service_id = $1";
+                let rows: Vec<(String, String)> = sqlx::query_as(query)
+                    .bind(service)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                rows
+            }
+        };
+        let (nginx, java) = (service(443), service(8443));
+        for s in [&nginx, &java] {
+            store.record(Discovery::Service(s.clone())).await.unwrap();
+        }
+
+        // Its certificate needs the proxy, its key exchange only the interposer, which wins.
+        record(finding(Some(nginx.id), Primitive::Rsa, Usage::Signature))
+            .await
+            .unwrap();
+        assert_eq!(
+            open(nginx.id).await,
+            [("proxy".into(), "discovered".into())]
+        );
+        record(finding(
+            Some(nginx.id),
+            Primitive::X25519,
+            Usage::KeyExchange,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            open(nginx.id).await,
+            [("interposer".into(), "discovered".into())]
+        );
+        record(finding(Some(nginx.id), Primitive::Rsa, Usage::Signature))
+            .await
+            .unwrap();
+        assert_eq!(
+            open(nginx.id).await,
+            [("interposer".into(), "discovered".into())]
+        );
+
+        // Once staged, a remediation keeps its class.
+        record(finding(Some(java.id), Primitive::Rsa, Usage::Signature))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE remediations SET state = 'staged' WHERE service_id = $1")
+            .bind(java.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        record(finding(
+            Some(java.id),
+            Primitive::X25519,
+            Usage::KeyExchange,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(open(java.id).await, [("proxy".into(), "staged".into())]);
+
+        // A key at rest has no agent to fix it: a plan item, once however often it is reported.
+        let at_rest = finding(None, Primitive::Rsa, Usage::Signature);
+        record(at_rest.clone()).await.unwrap();
+        record(at_rest.clone()).await.unwrap();
+        let plan: Vec<(Uuid,)> = sqlx::query_as("SELECT finding_id FROM plan_items")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(plan, [(at_rest.id,)]);
+
+        // Already post-quantum: nothing to do.
+        let modern = service(9443);
+        store
+            .record(Discovery::Service(modern.clone()))
+            .await
+            .unwrap();
+        record(finding(
+            Some(modern.id),
+            Primitive::X25519Mlkem768,
+            Usage::KeyExchange,
+        ))
+        .await
+        .unwrap();
+        assert!(open(modern.id).await.is_empty());
     }
 }

@@ -9,6 +9,7 @@ use chrono::{TimeDelta, Utc};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rcgen::{SignatureAlgorithm, PKCS_ML_DSA_65};
 use rustls::pki_types::CertificateDer;
+use sentinella_agent::remediation::proxy::Brokered;
 use sentinella_agent::remediation::Remediator;
 use sentinella_agent::server;
 use sentinella_control_plane::{agents::Agents, authorizer::Authorizer};
@@ -21,7 +22,7 @@ use sentinella_types::scope::{ScopeEntry, ScopeManifest, ScopeService, SignedSco
 use sentinella_types::service::Proto;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tonic::transport::{self, Certificate};
 use uuid::Uuid;
 
@@ -124,6 +125,7 @@ impl Identity {
 pub struct Agent {
     remediator: Arc<Remediator>,
     runtime: Option<Runtime>,
+    _shutdown: watch::Sender<bool>,
     pub port: u16,
 }
 
@@ -150,12 +152,14 @@ impl Agent {
         let listener = runtime.spawn(TcpListener::bind(("127.0.0.1", port)));
         let listener = listener.await.unwrap().unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (shutdown, shutdown_rx) = watch::channel(false);
         let serving = server::serve(
             listener,
             ca.certificate(),
             identity,
             "control-plane.test".to_owned(),
             remediator.clone(),
+            shutdown_rx,
         );
         let running = remediator.clone();
         runtime.spawn(async move { running.run().await.unwrap() });
@@ -163,8 +167,14 @@ impl Agent {
         Self {
             remediator,
             runtime: Some(runtime),
+            _shutdown: shutdown,
             port,
         }
+    }
+
+    /// Every handshake that it passes on from now on.
+    pub fn handshakes(&self) -> broadcast::Receiver<Brokered> {
+        self.remediator.brokered()
     }
 
     /// Waits until it reports a problem with the service on `port` that contains `expected`, or

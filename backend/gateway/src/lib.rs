@@ -1,6 +1,6 @@
 #![expect(
     dead_code,
-    reason = "auth, the ledger, and the auth gate on /api/stream are not wired up yet"
+    reason = "some API handlers are not yet used by the current runtime"
 )]
 
 pub mod routes {
@@ -17,9 +17,11 @@ pub mod routes {
 }
 
 pub mod auth;
-
 pub mod errors;
 pub mod fixtures;
+pub mod ledger_store;
+pub mod monitor;
+pub mod remediator;
 pub mod sse;
 pub mod store;
 
@@ -30,25 +32,38 @@ use axum::{
     routing::{get, post},
     Extension, Router,
 };
+use sentinella_types::event::HandshakeEvent;
+use tokio::sync::broadcast;
 
 use crate::auth::credentials::CredentialStore;
 use crate::auth::refresh_store::RefreshTokenStore;
 use crate::auth::revocation::RevocationStore;
 use crate::auth::service::TokenService;
+use crate::ledger_store::LedgerStore;
+use crate::remediator::{NoRemediator, Remediator};
 use crate::store::EstateStore;
 
-/// Wraps the configured Origin the gateway accepts on cookie-mutating auth
-/// routes (`/api/auth/refresh`, `/api/auth/logout`). Distinct newtype so it
-/// can't be confused with any other `Arc<String>` in request extensions.
+/// Wraps the configured Origin accepted on cookie-mutating auth routes.
 #[derive(Debug, Clone)]
 pub struct AllowedOrigin(pub String);
-use sentinella_types::event::HandshakeEvent;
-use tokio::sync::broadcast;
 
-/// Builds the gateway's router. `handshakes` is the shared channel of validated handshake
-/// events — created and owned by whoever embeds this router (the control plane, in
-/// production; a throwaway channel that nothing publishes to, for standalone dev use).
-/// Each `/api/stream` client subscribes to it independently via `.subscribe()`.
+/// Configuration required to build the gateway router.
+pub struct RouterConfig {
+    pub handshakes: broadcast::Sender<HandshakeEvent>,
+    pub migration_events: sse::MigrationPublisher,
+    pub token_service: Arc<TokenService>,
+    pub revocation_store: Arc<dyn RevocationStore>,
+    pub refresh_token_store: Arc<dyn RefreshTokenStore>,
+    pub allowed_origin: AllowedOrigin,
+    pub credential_store: Arc<dyn CredentialStore>,
+    pub estate_store: Arc<dyn EstateStore>,
+    pub ledger_store: Arc<dyn LedgerStore>,
+    pub handshake_monitor: Arc<monitor::HandshakeMonitor>,
+    pub remediator: Arc<dyn Remediator>,
+}
+
+/// Builds the gateway router with no ledger and no migration events, as the standalone gateway
+/// and the tests run it.
 pub fn router(
     handshakes: broadcast::Sender<HandshakeEvent>,
     token_service: Arc<TokenService>,
@@ -58,6 +73,42 @@ pub fn router(
     credential_store: Arc<dyn CredentialStore>,
     estate_store: Arc<dyn EstateStore>,
 ) -> Router {
+    let (migration_events, _migration_rx) = broadcast::channel(4096);
+
+    router_with_ledger(RouterConfig {
+        handshakes,
+        migration_events,
+        token_service,
+        revocation_store,
+        refresh_token_store,
+        allowed_origin,
+        credential_store,
+        estate_store,
+        ledger_store: Arc::new(crate::ledger_store::NoLedger),
+        handshake_monitor: Arc::new(monitor::HandshakeMonitor::new()),
+        remediator: Arc::new(NoRemediator),
+    })
+}
+
+/// Builds the gateway router with the supplied ledger and monitor configuration.
+pub fn router_with_ledger(config: RouterConfig) -> Router {
+    let RouterConfig {
+        handshakes,
+        migration_events,
+        token_service,
+        revocation_store,
+        refresh_token_store,
+        allowed_origin,
+        credential_store,
+        estate_store,
+        ledger_store,
+        handshake_monitor,
+        remediator,
+    } = config;
+
+    handshake_monitor.start(handshakes.subscribe());
+
+    // Every route but health and auth needs a signed-in user: each handler takes `AuthClaims`.
     Router::new()
         // Estate
         .route("/api/estate", get(routes::estate::get_estate))
@@ -90,12 +141,17 @@ pub fn router(
             post(routes::remediations::rollback_remediation),
         )
         // Policy
+        .route("/api/policy/{service}", get(routes::policy::get_policy))
         .route(
             "/api/policy/{service}/non-downgradable",
             post(routes::policy::set_non_downgradable),
         )
         // Ledger
         .route("/api/ledger", get(routes::ledger::get_ledger))
+        .route(
+            "/api/ledger/public-key",
+            get(routes::ledger::get_ledger_public_key),
+        )
         .route(
             "/api/ledger/{id}/proof",
             get(routes::ledger::get_ledger_proof),
@@ -110,12 +166,21 @@ pub fn router(
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(handshakes)
+        .layer(Extension(migration_events))
         .layer(Extension(token_service))
         .layer(Extension(revocation_store))
         .layer(Extension(refresh_token_store))
         .layer(Extension(allowed_origin))
         .layer(Extension(credential_store))
         .layer(Extension(estate_store))
+        .layer(Extension(ledger_store))
+        .layer(Extension(handshake_monitor))
+        .layer(Extension(remediator))
+}
+
+/// Compatibility wrapper for callers using the monitor-oriented builder name.
+pub fn router_with_monitor(config: RouterConfig) -> Router {
+    router_with_ledger(config)
 }
 
 async fn fallback() -> impl axum::response::IntoResponse {
@@ -137,6 +202,7 @@ mod tests {
     use crate::auth::refresh_store::{InMemoryRefreshTokenStore, RefreshTokenStore};
     use crate::auth::revocation::{InMemoryRevocationStore, RevocationStore};
     use crate::auth::service::TokenService;
+    use crate::remediator::RemediatorError;
     use crate::sse;
     use crate::store::{EstateStore, InMemoryEstateStore};
     use crate::AllowedOrigin;
@@ -146,8 +212,10 @@ mod tests {
         response::IntoResponse,
     };
     use http_body_util::BodyExt;
+    use sentinella_types::remediation::{Policy, Remediation, State};
     use std::sync::Arc;
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     fn test_token_service() -> Arc<TokenService> {
         Arc::new(TokenService::from_bytes(&[0x42; 32]).unwrap())
@@ -178,6 +246,14 @@ mod tests {
         response
     }
 
+    fn viewer_token() -> String {
+        use crate::auth::roles::Role;
+        test_token_service()
+            .issue("test-viewer", &Role::Viewer)
+            .unwrap()
+            .0
+    }
+
     async fn request_with_sender(
         method: Method,
         uri: &str,
@@ -199,6 +275,7 @@ mod tests {
                 .method(method)
                 .uri(uri)
                 .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", viewer_token()))
                 .body(Body::from(body.to_owned()))
                 .unwrap(),
         )
@@ -314,6 +391,7 @@ mod tests {
             (Method::GET, "/api/plan-items"),
             (Method::GET, "/api/remediations"),
             (Method::GET, "/api/ledger"),
+            (Method::GET, "/api/ledger/public-key"),
             (Method::GET, "/api/health"),
             (Method::POST, "/api/auth/login"),
             (Method::POST, "/api/auth/refresh"),
@@ -383,6 +461,40 @@ mod tests {
                 );
             }
         }
+
+        // Validate the expanded health response contract, as an anonymous caller sees it.
+        let (status, health) =
+            health_request_with_auth(None, test_token_service(), test_revocation_store()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        assert!(health["status"].is_string());
+        assert!(health["version"].is_string());
+        assert!(health["uptime_seconds"].is_number());
+        assert!(health["checked_at"].is_string());
+
+        assert_eq!(health["handshakes"]["window_seconds"], 300);
+        assert!(health["handshakes"]["total"].is_number());
+        assert!(health["handshakes"]["succeeded"].is_number());
+        assert!(health["handshakes"]["failed"]["client"].is_number());
+        assert!(health["handshakes"]["failed"]["service"].is_number());
+        assert!(health["handshakes"]["refused"].is_number());
+
+        // These metrics are nullable when there is insufficient traffic.
+        assert!(
+            health["handshakes"]["success_rate"].is_number()
+                || health["handshakes"]["success_rate"].is_null()
+        );
+        assert!(
+            health["handshakes"]["p95_ms"].is_number() || health["handshakes"]["p95_ms"].is_null()
+        );
+
+        assert!(health["handshakes"]["slo"]["success_rate"].is_number());
+        assert!(health["handshakes"]["slo"]["p95_ms"].is_number());
+
+        // Unauthenticated health requests must not expose service IDs.
+        assert!(health.get("breaches").is_none());
+        assert!(health.get("services").is_none());
+        assert!(health.get("series").is_none());
 
         let (status, body) = request(Method::GET, "/api/findings/not-a-uuid", "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -716,6 +828,14 @@ mod tests {
             .unwrap()
             .to_string();
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let body = login_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let bearer = format!("Bearer {}", body["access_token"].as_str().unwrap());
 
         let logout_response = build_router()
             .oneshot(
@@ -723,6 +843,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/auth/logout")
                     .header("origin", "http://127.0.0.1:3000")
+                    .header("authorization", bearer.clone())
                     .header("cookie", cookie_pair.clone())
                     .body(Body::empty())
                     .unwrap(),
@@ -756,14 +877,224 @@ mod tests {
             .unwrap();
 
         assert_eq!(refresh_after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        // Nor the access token it was sent with.
+        let read_after_logout = build_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/estate")
+                    .header("authorization", bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_after_logout.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn ledger_returns_not_implemented_until_signed_storage_is_connected() {
-        let (status, body) = request(Method::GET, "/api/ledger", "").await;
+    async fn every_read_needs_a_login() {
+        for uri in [
+            "/api/estate",
+            "/api/estate/graph",
+            "/api/coverage",
+            "/api/cbom/export",
+            "/api/findings",
+            "/api/findings/66666666-6666-6666-6666-666666666666",
+            "/api/plan-items",
+            "/api/remediations",
+            "/api/ledger",
+            "/api/ledger/public-key",
+            "/api/ledger/66666666-6666-6666-6666-666666666666/proof",
+            "/api/policy/33333333-3333-3333-3333-333333333333",
+        ] {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            let response = router(
+                tx,
+                test_token_service(),
+                test_revocation_store(),
+                test_refresh_token_store(),
+                test_allowed_origin(),
+                test_credential_store(),
+                test_estate_store(),
+            )
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
 
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert!(body.contains(r#""error""#));
+    const COMMANDS: [(&str, &str); 4] = [
+        (
+            "/api/remediations/77777777-7777-7777-7777-777777777777/stage",
+            "",
+        ),
+        (
+            "/api/remediations/77777777-7777-7777-7777-777777777777/promote",
+            "",
+        ),
+        (
+            "/api/remediations/77777777-7777-7777-7777-777777777777/rollback",
+            r#"{"to":"staged"}"#,
+        ),
+        (
+            "/api/policy/33333333-3333-3333-3333-333333333333/non-downgradable",
+            r#"{"non_downgradable":true}"#,
+        ),
+    ];
+
+    fn command(uri: &str, body: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_gateway_without_a_control_plane_refuses_commands() {
+        use crate::auth::roles::Role;
+
+        let (operator, _) = test_token_service()
+            .issue("test-operator", &Role::Operator)
+            .unwrap();
+        for (uri, body) in COMMANDS {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            let response = router(
+                tx,
+                test_token_service(),
+                test_revocation_store(),
+                test_refresh_token_store(),
+                test_allowed_origin(),
+                test_credential_store(),
+                test_estate_store(),
+            )
+            .oneshot(command(uri, body, &operator))
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
+    }
+
+    /// Remembers what it was asked, and refuses everything as busy.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::remediator::Remediator for Recording {
+        async fn stage(&self, id: Uuid, actor: &str) -> Result<Remediation, RemediatorError> {
+            self.0.lock().unwrap().push(format!("{actor} stage {id}"));
+            Err(RemediatorError::Busy)
+        }
+        async fn promote(&self, id: Uuid, actor: &str) -> Result<Remediation, RemediatorError> {
+            self.0.lock().unwrap().push(format!("{actor} promote {id}"));
+            Err(RemediatorError::Busy)
+        }
+        async fn rollback(
+            &self,
+            id: Uuid,
+            to: State,
+            actor: &str,
+        ) -> Result<Remediation, RemediatorError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{actor} rollback {id} to {to}"));
+            Err(RemediatorError::Busy)
+        }
+        async fn set_non_downgradable(
+            &self,
+            service: Uuid,
+            on: bool,
+            actor: &str,
+        ) -> Result<Policy, RemediatorError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{actor} policy {service} {on}"));
+            Err(RemediatorError::Busy)
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_go_to_the_remediator_as_the_signed_in_operator() {
+        use crate::auth::roles::Role;
+
+        let recording = Arc::new(Recording::default());
+        let app = |remediator: Arc<Recording>| {
+            let (handshakes, _) = tokio::sync::broadcast::channel(1);
+            let (migration_events, _) = tokio::sync::broadcast::channel(1);
+            super::router_with_ledger(super::RouterConfig {
+                handshakes,
+                migration_events,
+                token_service: test_token_service(),
+                revocation_store: test_revocation_store(),
+                refresh_token_store: test_refresh_token_store(),
+                allowed_origin: test_allowed_origin(),
+                credential_store: test_credential_store(),
+                estate_store: test_estate_store(),
+                ledger_store: Arc::new(crate::ledger_store::NoLedger),
+                handshake_monitor: Arc::new(crate::monitor::HandshakeMonitor::new()),
+                remediator,
+            })
+        };
+        let (sneha, _) = test_token_service()
+            .issue("sneha", &Role::Operator)
+            .unwrap();
+        for (uri, body) in COMMANDS {
+            let response = app(recording.clone())
+                .oneshot(command(uri, body, &sneha))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{uri}");
+        }
+        assert_eq!(
+            *recording.0.lock().unwrap(),
+            [
+                "sneha stage 77777777-7777-7777-7777-777777777777",
+                "sneha promote 77777777-7777-7777-7777-777777777777",
+                "sneha rollback 77777777-7777-7777-7777-777777777777 to staged",
+                "sneha policy 33333333-3333-3333-3333-333333333333 true",
+            ]
+        );
+
+        // Who did it comes from the token alone, and a viewer gets nowhere.
+        let refused = [
+            (
+                "/api/policy/33333333-3333-3333-3333-333333333333/non-downgradable",
+                r#"{"non_downgradable":true,"set_by":"someone-else"}"#,
+            ),
+            (
+                "/api/remediations/77777777-7777-7777-7777-777777777777/rollback",
+                "",
+            ),
+        ];
+        for (uri, body) in refused {
+            let response = app(recording.clone())
+                .oneshot(command(uri, body, &sneha))
+                .await
+                .unwrap();
+            assert!(
+                response.status().is_client_error(),
+                "{uri}: {}",
+                response.status()
+            );
+        }
+        let (viewer, _) = test_token_service().issue("v", &Role::Viewer).unwrap();
+        let (uri, body) = COMMANDS[0];
+        let response = app(recording.clone())
+            .oneshot(command(uri, body, &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            recording.0.lock().unwrap().len(),
+            4,
+            "nothing more reached it"
+        );
     }
 
     #[tokio::test]
@@ -835,7 +1166,7 @@ mod tests {
 
         let (token, _) = service.issue("test-user", &Role::Viewer).unwrap();
         let jti = service.verify(&token).unwrap().jti;
-        store.revoke(&jti);
+        store.revoke(&jti).await.unwrap();
 
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
 
@@ -886,7 +1217,9 @@ mod tests {
             exp: 0, // Unix epoch: unambiguously in the past.
         };
 
-        let sse_response = event_stream(already_expired, State(tx)).await;
+        let (migrations, _) = tokio::sync::broadcast::channel(16);
+        let sse_response =
+            event_stream(already_expired, State(tx), axum::Extension(migrations)).await;
         let mut body = sse_response.into_response().into_body();
 
         // The stream should end (no more frames) almost immediately, not run forever.
@@ -902,5 +1235,98 @@ mod tests {
             outcome.is_ok(),
             "stream did not close within 3 seconds of an already-expired token"
         );
+    }
+
+    async fn health_request_with_auth(
+        token: Option<&str>,
+        token_service: Arc<TokenService>,
+        revocation_store: Arc<dyn RevocationStore>,
+    ) -> (StatusCode, serde_json::Value) {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let mut builder = Request::builder().method(Method::GET).uri("/api/health");
+
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+
+        let response = router(
+            tx,
+            token_service,
+            revocation_store,
+            test_refresh_token_store(),
+            test_allowed_origin(),
+            test_credential_store(),
+            test_estate_store(),
+        )
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap();
+
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn health_is_accessible_without_a_token() {
+        let (status, value) =
+            health_request_with_auth(None, test_token_service(), test_revocation_store()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["status"].is_string());
+        assert!(value.get("breaches").is_none());
+        assert!(value.get("services").is_none());
+    }
+
+    #[tokio::test]
+    async fn health_is_accessible_with_an_invalid_token() {
+        let (status, value) = health_request_with_auth(
+            Some("invalid-token"),
+            test_token_service(),
+            test_revocation_store(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value.get("breaches").is_none());
+        assert!(value.get("services").is_none());
+    }
+
+    #[tokio::test]
+    async fn valid_token_receives_breaches_field() {
+        use crate::auth::roles::Role;
+
+        let token_service = test_token_service();
+        let (token, _) = token_service.issue("health-test", &Role::Viewer).unwrap();
+
+        let (status, value) =
+            health_request_with_auth(Some(&token), token_service, test_revocation_store()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["breaches"].is_array());
+        assert!(value["services"].is_object());
+        assert_eq!(value["series"].as_array().map(Vec::len), Some(30));
+    }
+
+    #[tokio::test]
+    async fn revoked_token_does_not_receive_breaches_field() {
+        use crate::auth::roles::Role;
+
+        let token_service = test_token_service();
+        let (token, _) = token_service.issue("health-test", &Role::Viewer).unwrap();
+        let claims = token_service.verify(&token).unwrap();
+
+        let revocation_store = Arc::new(InMemoryRevocationStore::new());
+        revocation_store.revoke(&claims.jti).await.unwrap();
+
+        let (status, value) =
+            health_request_with_auth(Some(&token), token_service, revocation_store).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(value.get("breaches").is_none());
+        assert!(value.get("services").is_none());
     }
 }

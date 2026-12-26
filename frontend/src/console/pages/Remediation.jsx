@@ -1,13 +1,13 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeftRight, ClipboardList, ShieldAlert, Undo2, Zap } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useRef } from 'react'
 import { useSearchParams } from 'react-router'
 import { api } from '../../api/client.js'
-import { CLASS_LABEL, LIFECYCLE, STATE_LABEL, cryptoState, serviceRows } from '../../lib/estate.js'
+import { CLASS_LABEL, LIFECYCLE, STATE_LABEL, cryptoState, primitiveState, serviceRows } from '../../lib/estate.js'
 import { ago } from '../../lib/format.js'
 import { classReason } from '../../lib/why.js'
-import { canAct, useEstate, useFindings, usePlanItems, useRemediations, useSession } from '../data.js'
-import { Empty, InDevelopment, Loaded, Node, PageHead, QueryError, StateChip, Well, primaryButton, secondaryButton } from '../ui.jsx'
+import { canAct, useEstate, useFindings, useGraph, usePlanItems, usePolicy, useRemediations, useSession } from '../data.js'
+import { Empty, Loaded, Node, PageHead, QueryError, StateChip, Well, primaryButton, secondaryButton } from '../ui.jsx'
 
 const CLASSES = [
   ['interposer', Zap],
@@ -18,8 +18,10 @@ const CLASSES = [
 /** Sends one step to the gateway and shows the state it answers with. Nothing changes on screen before that. */
 function useStep(remediation) {
   const queryClient = useQueryClient()
+  const previous = LIFECYCLE[LIFECYCLE.indexOf(remediation.state) - 1]
   return useMutation({
-    mutationFn: (action) => api(`/api/remediations/${remediation.id}/${action}`, { method: 'POST' }),
+    mutationFn: (action) =>
+      api(`/api/remediations/${remediation.id}/${action}`, { method: 'POST', body: action === 'rollback' ? { to: previous } : undefined }),
     onSuccess: (confirmed) =>
       queryClient.setQueryData(['/api/remediations'], (page) => page && { ...page, items: page.items.map((r) => (r.id === confirmed.id ? confirmed : r)) }),
   })
@@ -53,13 +55,18 @@ function Lifecycle({ current, pending }) {
   )
 }
 
-function MigrationCard({ remediation, name, mayAct }) {
+function MigrationCard({ remediation, row, mayAct }) {
+  const name = row?.name ?? remediation.service_id
   const step = useStep(remediation)
   const current = LIFECYCLE.indexOf(remediation.state)
   const action = step.isPending ? step.variables : null
   const pending = action === 'stage' ? 1 : action === 'promote' ? current + 1 : action === 'rollback' ? current - 1 : null
   const next = LIFECYCLE[current + 1]
   const previous = LIFECYCLE[current - 1]
+  // The gateway refuses to roll back a service that refuses classical clients.
+  const strict = usePolicy(remediation.service_id).data?.non_downgradable
+  // Refused clients never complete a handshake, so a classical one got past Sentinella.
+  const bypassed = strict && primitiveState(row?.group) === 'classical'
   const Icon = CLASSES.find(([c]) => c === remediation.class)[1]
 
   return (
@@ -70,6 +77,15 @@ function MigrationCard({ remediation, name, mayAct }) {
         <StateChip state={cryptoState(remediation.state)} />
         <span className="ml-auto text-faint">updated {ago(remediation.updated_at)}</span>
       </div>
+      {bypassed && (
+        <p role="alert" className="flex gap-2 text-sm leading-relaxed text-ink">
+          <StateChip state="refused" />
+          <span>
+            {row.groupClients[0]} of {row.groupClients[1]} current clients still get {row.group}, which this service refuses: they reach it
+            without going through Sentinella, such as over a container network.
+          </span>
+        </p>
+      )}
       {mayAct && !remediation.closed_at && (
         <div className="flex flex-wrap gap-2 border-t border-line pt-3">
           {remediation.state === 'discovered' ? (
@@ -83,12 +99,15 @@ function MigrationCard({ remediation, name, mayAct }) {
               </button>
             )
           )}
-          {previous && (
-            <button type="button" disabled={step.isPending} onClick={() => step.mutate('rollback')} className={secondaryButton}>
-              <Undo2 aria-hidden="true" className="size-3.5" />
-              Roll back to {STATE_LABEL[previous]}
-            </button>
-          )}
+          {previous &&
+            (strict ? (
+              <p className="self-center font-mono text-[11px] text-muted">Refuses classical clients: allow them below to roll back</p>
+            ) : (
+              <button type="button" disabled={step.isPending} onClick={() => step.mutate('rollback')} className={secondaryButton}>
+                <Undo2 aria-hidden="true" className="size-3.5" />
+                Roll back to {STATE_LABEL[previous]}
+              </button>
+            ))}
         </div>
       )}
       <div aria-live="polite" className="empty:hidden">
@@ -104,14 +123,16 @@ function MigrationCard({ remediation, name, mayAct }) {
   )
 }
 
-/** Refusing classical clients on one service. The gateway has no read for policy yet, so the setting shows once it is set here. */
+/** Refusing classical clients on one service. */
 function PolicyToggle({ row, mayAct }) {
   const dialog = useRef(null)
-  const [policy, setPolicy] = useState(null)
+  const queryClient = useQueryClient()
+  const current = usePolicy(row.id)
   const set = useMutation({
     mutationFn: (on) => api(`/api/policy/${row.id}/non-downgradable`, { method: 'POST', body: { non_downgradable: on } }),
-    onSuccess: setPolicy,
+    onSuccess: (policy) => queryClient.setQueryData([`/api/policy/${row.id}`], policy),
   })
+  const policy = current.data
   const ready = LIFECYCLE.indexOf(row.lifecycle) >= LIFECYCLE.indexOf('hybrid')
   const choice = set.isPending ? null : policy?.non_downgradable
 
@@ -121,11 +142,15 @@ function PolicyToggle({ row, mayAct }) {
       <span className="text-faint">
         {set.isPending
           ? 'waiting for the gateway…'
-          : policy
-            ? `${policy.non_downgradable ? 'refuses classical' : 'allows classical'} · set by ${policy.set_by} ${ago(policy.set_at)}`
-            : ready
-              ? 'current setting not readable yet'
-              : 'refusing classical is offered once it serves hybrid'}
+          : current.isPending
+            ? 'reading the setting…'
+            : current.isError
+              ? `setting unknown: ${current.error.message}`
+              : policy.set_by
+                ? `${policy.non_downgradable ? 'refuses classical' : 'allows classical'} · set by ${policy.set_by} ${ago(policy.set_at)}`
+                : ready
+                  ? 'allows classical · never changed'
+                  : 'refusing classical is offered once it serves hybrid'}
       </span>
       {mayAct && ready && (
           <fieldset className="flex gap-1" disabled={set.isPending}>
@@ -226,11 +251,11 @@ export default function Remediation() {
   const busiest = CLASSES.find(([c]) => (remediations.data ?? []).some((r) => r.class === c && !r.closed_at))?.[0] ?? 'interposer'
   const tab = CLASSES.some(([c]) => c === params.get('class')) ? params.get('class') : busiest
   const estate = useEstate()
-  const findings = useFindings()
-  const rows = serviceRows(estate.data, findings.all, undefined, remediations.data)
-  const name = (id) => rows.find((r) => r.id === id)?.name ?? id
+  const findings = useFindings({ complete: true })
+  const graph = useGraph()
+  const rows = serviceRows(estate.data, findings.all, graph.data, remediations.data)
+  const row = (id) => rows.find((r) => r.id === id)
   const items = (remediations.data ?? []).filter((r) => r.class === tab)
-  const waiting = rows.filter((r) => r.classes.includes(tab) && !r.remediation)
   const count = (c) => (c === 'plan' ? rows.filter((r) => r.classes.includes('plan')).length : (remediations.data ?? []).filter((r) => r.class === c).length)
   const migrating = rows.filter((r) => r.remediation)
 
@@ -266,7 +291,7 @@ export default function Remediation() {
                 {items.length ? (
                   <div className="grid gap-4 lg:grid-cols-2">
                     {items.map((r) => (
-                      <MigrationCard key={r.id} remediation={r} name={name(r.service_id)} mayAct={mayAct} />
+                      <MigrationCard key={r.id} remediation={r} row={row(r.service_id)} mayAct={mayAct} />
                     ))}
                   </div>
                 ) : (
@@ -275,19 +300,6 @@ export default function Remediation() {
                       ? 'Services on dynamically linked OpenSSL 3.5 or newer land here. Each takes one restart and no code change.'
                       : 'Services the interposer cannot reach land here, fronted by a hybrid TLS proxy.'}
                   </Empty>
-                )}
-                {waiting.length > 0 && (
-                  <section className="space-y-1.5">
-                    <h2 className="flex items-center gap-2 font-mono text-xs text-muted">
-                      Sorted here, not started <InDevelopment />
-                    </h2>
-                    {waiting.map((r) => (
-                      <Well key={r.id} className="flex-wrap">
-                        <span className="min-w-0 break-all">{r.name}</span>
-                        <span className="ml-auto text-faint">starting a migration from the console comes with the orchestrator</span>
-                      </Well>
-                    ))}
-                  </section>
                 )}
               </div>
             )}

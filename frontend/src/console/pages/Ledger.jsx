@@ -1,9 +1,8 @@
-import { BookLock, HeartPulse } from 'lucide-react'
-import { serviceRows } from '../../lib/estate.js'
+import { BadgeCheck, BookLock, HeartPulse, ShieldX } from 'lucide-react'
+import { STATE_LABEL, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
-import { summarize } from '../../lib/handshakes.js'
-import { useEstate, useHealth, useLedger } from '../data.js'
-import { useLive } from '../live.jsx'
+import { useEstate, useHealth, useLedger, useLedgerKey, useVerifiedEntry } from '../data.js'
+import { useHandshakes, useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, QueryError, Skeleton, Well } from '../ui.jsx'
 
 const STREAM = { live: 'connected', connecting: 'connecting', reconnecting: 'reconnecting', paused: 'paused by you', 'signed-out': 'signed out' }
@@ -22,12 +21,10 @@ function Term({ term, children }) {
 function HealthPanel() {
   const health = useHealth()
   const estate = useEstate()
-  const { events, status, lastEventAt } = useLive()
-  const s = summarize(events)
+  const { status } = useLive()
+  const s = useHandshakes()
   const names = Object.fromEntries(serviceRows(estate.data).map((r) => [r.id, r.name]))
-  const byService = Object.entries(Object.groupBy(events, (e) => e.service_id))
-    .map(([id, list]) => ({ id, ...summarize(list), last: list.at(-1).at }))
-    .sort((a, b) => b.total - a.total)
+  const byService = s.services
 
   return (
     <Node icon={HeartPulse} title="Health" aside="handshakes over the last 5 minutes" bodyClassName="space-y-4 p-4">
@@ -45,7 +42,7 @@ function HealthPanel() {
           </>
         )}
         <Term term="Live stream">{STREAM[status]}</Term>
-        <Term term="Last handshake">{lastEventAt ? ago(lastEventAt) : 'none in 5 min'}</Term>
+        <Term term="Last handshake">{s.last ? ago(s.last) : 'none in 5 min'}</Term>
         <Term term="Succeeded">{percent(s.successRate)}</Term>
         <Term term="Latency p50 / p95">
           {latency(s.p50)} / {latency(s.p95)}
@@ -54,6 +51,7 @@ function HealthPanel() {
         <Term term="Failed: client · service">
           {s.failures.client} · {s.failures.service}
         </Term>
+        <Term term="Counted">{s.complete ? 'every handshake' : `not all: ${s.dropped} lost since the gateway started`}</Term>
       </dl>
       {byService.length ? (
         <div className="scroll-table">
@@ -74,7 +72,7 @@ function HealthPanel() {
                   <th scope="row" className="px-3 py-2 text-left font-normal text-ink">{names[row.id] ?? row.id}</th>
                   <td className="px-3 py-2 text-ink tabular-nums">{row.total}</td>
                   <td className="px-3 py-2 text-ink tabular-nums">{percent(row.successRate)}</td>
-                  <td className="px-3 py-2 text-ink tabular-nums">{percent(row.total ? row.counts.hybrid / row.total : null)}</td>
+                  <td className="px-3 py-2 text-ink tabular-nums">{percent(row.hybridShare)}</td>
                   <td className="px-3 py-2 text-ink tabular-nums">{latency(row.p95)}</td>
                   <td className="px-3 py-2 text-muted">{ago(row.last)}</td>
                 </tr>
@@ -89,8 +87,73 @@ function HealthPanel() {
   )
 }
 
+/** One entry, as its own leaf says, once the browser has checked it. */
+function LedgerEntry({ entry, publicKey }) {
+  const check = useVerifiedEntry(entry, publicKey)
+  const verified = check.data?.verified
+  const event = check.data?.event ?? entry.event
+  return (
+    <Well className="flex-wrap">
+      <span className="text-faint tabular-nums">#{entry.index}</span>
+      <span className="min-w-0 truncate">
+        {event.from === event.to ? STATE_LABEL[event.to] : `${STATE_LABEL[event.from]} → ${STATE_LABEL[event.to]}`}
+        {event.non_downgradable && ' · refuses classical'}
+        {!event.success && ' · failed'}
+        <span className="text-muted"> · {event.actor}</span>
+      </span>
+      <span className="ml-auto flex items-center gap-2">
+        {publicKey && !publicKey.trusted ? (
+          <span className="flex items-center gap-1 text-refused">
+            <ShieldX aria-hidden="true" className="size-3.5" />
+            not checked: untrusted key
+          </span>
+        ) : !publicKey || check.isPending ? (
+          <span className="text-faint">checking…</span>
+        ) : verified ? (
+          <span className="flex items-center gap-1 text-ink" title="Its proof leads to the tree head, and both the Ed25519 and the ML-DSA-65 signature on that hold">
+            <BadgeCheck aria-hidden="true" className="size-3.5" />
+            verified
+          </span>
+        ) : (
+          <span className="flex items-center gap-1 text-refused">
+            <ShieldX aria-hidden="true" className="size-3.5" />
+            {check.isError ? `not checked: ${check.error.message}` : 'does not verify'}
+          </span>
+        )}
+        <span className="text-faint">{ago(entry.recorded_at)}</span>
+      </span>
+    </Well>
+  )
+}
+
+const grouped = (hex) => hex.match(/.{1,4}/g).join(' ')
+
+/** Which key signed the ledger, and whether this console was built to trust it. */
+function KeyNote({ publicKey }) {
+  if (!publicKey.trusted) {
+    return (
+      <p role="alert" className="flex gap-2 text-sm leading-relaxed text-ink">
+        <ShieldX aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-refused" />
+        <span>
+          The gateway signs with a key this console does not trust, so no entry is checked. Signed by{' '}
+          <span className="font-mono text-xs break-all">{grouped(publicKey.fingerprint)}</span>.
+        </span>
+      </p>
+    )
+  }
+  if (publicKey.pinned) return null
+  return (
+    <p className="text-xs leading-relaxed text-muted">
+      Signed by <span className="font-mono break-all text-ink">{grouped(publicKey.fingerprint)}</span>. Compare it with the{' '}
+      <span className="font-mono">ledger_key</span> the control plane logs at startup, or build the console with{' '}
+      <span className="font-mono">VITE_LEDGER_KEY_SHA256</span> set to it so no other key is trusted.
+    </p>
+  )
+}
+
 function LedgerTimeline() {
   const ledger = useLedger()
+  const key = useLedgerKey()
   if (ledger.error?.status === 501) {
     return (
       <Node icon={BookLock} title="Ledger" aside="in development" bodyClassName="space-y-2 p-4">
@@ -102,23 +165,20 @@ function LedgerTimeline() {
     )
   }
   return (
-    <Node icon={BookLock} title="Ledger" bodyClassName="p-3">
+    <Node icon={BookLock} title="Ledger" aside={key.data && (key.data.pinned ? 'key pinned' : 'key not pinned')} bodyClassName="space-y-3 p-3">
+      {key.data && <KeyNote publicKey={key.data} />}
       <Loaded query={ledger} rows={4}>
         {(page) =>
           page.items?.length ? (
             <ol className="space-y-1.5">
               {page.items.map((entry) => (
                 <li key={entry.id}>
-                  <Well>
-                    <span className="text-faint tabular-nums">#{entry.leaf_index}</span>
-                    <span className="truncate">{entry.remediation_id}</span>
-                    <span className="ml-auto text-faint">{ago(entry.recorded_at)}</span>
-                  </Well>
+                  <LedgerEntry entry={entry} publicKey={key.data} />
                 </li>
               ))}
             </ol>
           ) : (
-            <Empty title="No entries yet">Every stage, promotion and rollback is recorded here and signed.</Empty>
+            <Empty title="No entries yet">Every command an agent answers is recorded here and signed, and this page checks each entry itself.</Empty>
           )
         }
       </Loaded>

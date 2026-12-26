@@ -38,10 +38,13 @@ fn hash_bytes(input: &[u8]) -> Hash {
 }
 
 /// An append-only Merkle tree. Stores each leaf's hash (not the raw data — callers keep the
-/// data itself elsewhere, e.g. in Postgres, and only need this tree for hashes and proofs).
+/// data itself elsewhere, e.g. in Postgres, and only need this tree for hashes and proofs), and
+/// the hash of every complete subtree, so that a root or a proof costs a few dozen hashes at any
+/// size rather than one per leaf.
 #[derive(Debug, Clone, Default)]
 pub struct MerkleTree {
-    leaves: Vec<Hash>,
+    /// `levels[k][i]` is the hash of leaves `i * 2^k .. (i + 1) * 2^k`; level 0 is the leaves.
+    levels: Vec<Vec<Hash>>,
 }
 
 impl MerkleTree {
@@ -52,31 +55,61 @@ impl MerkleTree {
     /// Hashes and appends one leaf. Returns its index (0-based, in insertion order) —
     /// this is the `id` that `/api/ledger/:id/proof` will take.
     pub fn append(&mut self, data: &[u8]) -> usize {
-        self.leaves.push(leaf_hash(data));
-        self.leaves.len() - 1
+        if self.levels.is_empty() {
+            self.levels.push(Vec::new());
+        }
+        self.levels[0].push(leaf_hash(data));
+        let mut level = 0;
+        while self.levels[level].len().is_multiple_of(2) {
+            let nodes = &self.levels[level];
+            let parent = node_hash(&nodes[nodes.len() - 2], &nodes[nodes.len() - 1]);
+            if self.levels.len() == level + 1 {
+                self.levels.push(Vec::new());
+            }
+            self.levels[level + 1].push(parent);
+            level += 1;
+        }
+        self.len() - 1
+    }
+
+    /// Drops every leaf from `size` on, as if they had never been appended.
+    pub fn truncate(&mut self, size: usize) {
+        for (level, nodes) in self.levels.iter_mut().enumerate() {
+            nodes.truncate(size >> level);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.leaves.len()
+        self.levels.first().map_or(0, Vec::len)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.leaves.is_empty()
+        self.len() == 0
     }
 
-    /// Read access to the raw leaf hashes, for `proof.rs` to build audit paths from.
-    pub(crate) fn leaves(&self) -> &[Hash] {
-        &self.leaves
-    }
-
-    /// The root hash over the first `size` leaves. `None` if `size` is 0 or exceeds the
-    /// tree's current length — RFC 6962 defines the empty tree's hash as `SHA256()` with no
-    /// input, but we treat "no entries yet" as having no meaningful root to sign instead.
-    pub fn root_at(&self, size: usize) -> Option<Hash> {
-        if size == 0 || size > self.leaves.len() {
-            return None;
+    /// RFC 6962's `MTH` over leaves `start .. start + len`, from the stored subtrees. In the
+    /// ranges `MTH` and `PATH` split a tree into, the left part is always a stored subtree.
+    pub(crate) fn range_hash(&self, start: usize, len: usize) -> Hash {
+        debug_assert!(len > 0 && start + len <= self.len());
+        if len.is_power_of_two() && start.is_multiple_of(len) {
+            return self.levels[len.trailing_zeros() as usize][start / len];
         }
-        Some(subtree_hash(&self.leaves[..size]))
+        let split = largest_power_of_two_less_than(len);
+        node_hash(
+            &self.range_hash(start, split),
+            &self.range_hash(start + split, len - split),
+        )
+    }
+
+    /// The root hash over the first `size` leaves, `None` if `size` exceeds the tree's length.
+    /// The empty tree's root is `SHA256()` of no input, as RFC 6962 defines it, so an empty
+    /// ledger still has a head to sign.
+    pub fn root_at(&self, size: usize) -> Option<Hash> {
+        match size {
+            0 => Some(hash_bytes(&[])),
+            size if size <= self.len() => Some(self.range_hash(0, size)),
+            _ => None,
+        }
     }
 
     /// The root hash over every leaf appended so far.
@@ -87,7 +120,9 @@ impl MerkleTree {
 
 /// RFC 6962's `MTH` function: splits the leaves at the largest power of two strictly less
 /// than the count, hashes each half recursively, and combines them. A single leaf's subtree
-/// hash is just its own (already-prefixed) leaf hash, not re-hashed again.
+/// hash is just its own (already-prefixed) leaf hash, not re-hashed again. The reference
+/// `MerkleTree::range_hash` is checked against.
+#[cfg(test)]
 pub(crate) fn subtree_hash(leaves: &[Hash]) -> Hash {
     match leaves.len() {
         0 => unreachable!("subtree_hash is never called on an empty slice"),
@@ -114,9 +149,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_tree_has_no_root() {
+    fn empty_tree_root_is_the_hash_of_nothing() {
         let tree = MerkleTree::new();
-        assert_eq!(tree.root(), None);
+        assert_eq!(
+            tree.root().map(hex::encode).as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
     }
 
     #[test]
@@ -168,7 +206,6 @@ mod tests {
     fn root_at_rejects_out_of_range_sizes() {
         let mut tree = MerkleTree::new();
         tree.append(b"a");
-        assert_eq!(tree.root_at(0), None);
         assert_eq!(tree.root_at(2), None);
     }
 
@@ -180,6 +217,39 @@ mod tests {
         let two_leaves_combined = node_hash(&leaf_hash(b"a"), &leaf_hash(b"b"));
         let crafted_as_one_leaf = leaf_hash(&two_leaves_combined);
         assert_ne!(two_leaves_combined, crafted_as_one_leaf);
+    }
+
+    #[test]
+    fn stored_subtrees_give_the_roots_of_every_size() {
+        let mut tree = MerkleTree::new();
+        let mut leaves = Vec::new();
+        for i in 0..70u32 {
+            tree.append(&i.to_be_bytes());
+            leaves.push(leaf_hash(&i.to_be_bytes()));
+            for size in 1..=leaves.len() {
+                assert_eq!(tree.root_at(size), Some(subtree_hash(&leaves[..size])));
+            }
+        }
+    }
+
+    #[test]
+    fn truncating_undoes_appends() {
+        let mut tree = MerkleTree::new();
+        for i in 0..13u32 {
+            tree.append(&i.to_be_bytes());
+        }
+        let (root, len) = (tree.root(), tree.len());
+        for i in 13..40u32 {
+            tree.append(&i.to_be_bytes());
+        }
+        tree.truncate(len);
+        assert_eq!((tree.root(), tree.len()), (root, len));
+        tree.append(&13u32.to_be_bytes());
+        let mut fresh = MerkleTree::new();
+        for i in 0..14u32 {
+            fresh.append(&i.to_be_bytes());
+        }
+        assert_eq!(tree.root(), fresh.root());
     }
 
     #[test]

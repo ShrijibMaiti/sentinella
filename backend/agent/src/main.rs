@@ -22,8 +22,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    tracing_subscriber::fmt::init();
+    sentinella_telemetry::init()?;
     raise_file_limit();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [dir, url] = args.as_slice() else {
         return Err(
@@ -32,9 +33,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .into(),
         );
     };
+
     if !url.starts_with("https://") {
         return Err("the control plane URL must start with https://".into());
     }
+
     let dir = PathBuf::from(dir);
     let read = |name: &str| {
         let path = dir.join(name);
@@ -47,72 +50,174 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let certificate = CertificateDer::from_pem_slice(&cert_pem)?;
     let ca = Certificate::from_pem(read("ca.pem")?);
     let identity = Identity::from_pem(&cert_pem, read("key.pem")?);
+
     let endpoint = Endpoint::from_shared(url.clone())?;
     let control_plane = endpoint.uri().host().ok_or("the URL has no host")?;
     let control_plane = control_plane.trim_matches(['[', ']']).to_owned();
+
     let client = connect(endpoint, ca.clone(), identity.clone())?;
+
     let listener = match TcpListener::bind((Ipv6Addr::UNSPECIFIED, AGENT_PORT)).await {
         Ok(listener) => listener,
-        // No IPv6 on this host.
         Err(_) => TcpListener::bind((Ipv4Addr::UNSPECIFIED, AGENT_PORT)).await?,
     };
 
     log_scope(&store, &certificate);
+
     let (scopes, receiver) = watch::channel(store.current().cloned());
+
+    // Shared shutdown signal for all background tasks.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let heartbeats = {
         let (mut client, certificate) = (client.clone(), certificate.clone());
+        let mut shutdown_rx = shutdown_rx.clone();
+
         async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+
             loop {
-                interval.tick().await;
-                match heartbeat(&mut client, &mut store).await {
-                    Ok(true) => {
-                        log_scope(&store, &certificate);
-                        scopes.send_replace(store.current().cloned());
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        break;
                     }
-                    Ok(false) => {}
-                    Err(error) => warn!(?error, "heartbeat failed, keeping the current scope"),
+                    _ = interval.tick() => {
+                        match heartbeat(&mut client, &mut store).await {
+                            Ok(true) => {
+                                log_scope(&store, &certificate);
+                                scopes.send_replace(store.current().cloned());
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                warn!(?error, "heartbeat failed, keeping the current scope");
+                            }
+                        }
+                    }
                 }
             }
         }
     };
+
     let remediator = Remediator::new(dir, certificate.clone(), receiver.clone());
     let remediator = Arc::new(remediator);
-    let remediation = async {
-        let result = remediator.run().await;
-        result.map_err(|e| format!("cannot look after remediations: {e}"))
+
+    let remediation = {
+        let remediator = remediator.clone();
+        let shutdown_rx = shutdown_rx.clone();
+
+        async move {
+            remediator
+                .run_until_shutdown(Some(shutdown_rx))
+                .await
+                .map_err(|e| format!("cannot look after remediations: {e}"))
+        }
     };
-    let serving = async {
-        let serving = serve(listener, ca, identity, control_plane, remediator.clone());
-        serving
+
+    let serving = {
+        let remediator = remediator.clone();
+        let shutdown_rx = shutdown_rx.clone();
+
+        async move {
+            serve(
+                listener,
+                ca,
+                identity,
+                control_plane,
+                remediator,
+                shutdown_rx,
+            )
             .await
             .map_err(|e| format!("cannot take commands: {e}"))
+        }
     };
-    let discovery = async {
+
+    // Keep only the report receiver in the background task.
+    let reports = remediator.reports();
+    let mut report_shutdown_rx = shutdown_rx.clone();
+    let report_client = client.clone();
+    let mut resumed = remediator.resumed();
+
+    let discovery_task = tokio::spawn(async move {
         tokio::join!(
             heartbeats,
-            report_protection(client.clone(), remediator.reports()),
-            discovery::run(receiver, certificate, client),
+            async move {
+                tokio::select! {
+                        _ = report_shutdown_rx.changed() => {}
+                        _ = report_protection(report_client, reports) => {}
+                }
+            },
+            async move {
+                // Probing a service before its proxy is back would report it refusing everyone.
+                if resumed.wait_for(|done| *done).await.is_ok() {
+                    discovery::run(receiver, certificate, client).await;
+                }
+            },
         );
-        Ok(())
+    });
+    tokio::pin!(remediation);
+    tokio::pin!(serving);
+
+    let result = tokio::select! {
+        result = async {
+            tokio::try_join!(
+                biased;
+                &mut remediation,
+                &mut serving
+            )
+        } => {
+            result.map(|_| ())
+        }
+
+        signal = stop_requested() => {
+            signal?;
+            info!("Shutdown signal received.");
+
+            let _ = shutdown_tx.send(true);
+
+            tokio::try_join!(
+                biased;
+                &mut remediation,
+                &mut serving
+            )
+            .map(|_| ())
+        }
     };
-    // In this order: what was in place before a restart is read before any command can come in.
-    tokio::try_join!(biased; remediation, serving, discovery)?;
+
+    // Stop and drain all remaining background tasks.
+    let _ = shutdown_tx.send(true);
+    drop(remediator);
+    discovery_task.await?;
+
+    // Flush and shut down the telemetry provider.
+    sentinella_telemetry::shutdown()?;
+
+    result?;
     Ok(())
 }
 
 /// A proxied connection takes two descriptors, and the usual limit is 1024.
+/// Ctrl-C, or SIGTERM, which is what systemd, `docker stop` and Kubernetes send.
+async fn stop_requested() -> std::io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
 fn raise_file_limit() {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
+
     // SAFETY: both calls only access `limit`, which outlives them.
     let result = unsafe {
         libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
         limit.rlim_cur = limit.rlim_max;
         libc::setrlimit(libc::RLIMIT_NOFILE, &limit)
     };
+
     if result != 0 {
         warn!("cannot raise the limit on open files");
     }
@@ -123,10 +228,13 @@ fn log_scope(store: &ScopeStore, certificate: &CertificateDer<'_>) {
         info!("no scope yet, waiting for the control plane");
         return;
     };
+
     let version = scope.manifest().version;
+
     let authorized = scope
         .host_for_certificate(certificate)
         .map(|host| scope.authorize_host(host.host_id, Utc::now()));
+
     match authorized {
         Some(Ok(host)) => info!(version, host = %host.fqdn, "in scope"),
         Some(Err(reason)) => warn!(version, %reason, "refusing all work"),

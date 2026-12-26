@@ -29,7 +29,7 @@ use tonic::Status;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use self::interposer::Target;
+use self::interposer::{events::Relay, Target};
 use self::proxy::{redirect, terminator, Brokered, Error, Keys, Policy, Proxy};
 use crate::discovery::processes::Snapshot;
 use crate::scope::replace_file;
@@ -37,6 +37,8 @@ use crate::scope::replace_file;
 /// No listener can have this port, so strict rules pointing to it refuse everyone.
 const NO_PROXY: u16 = 1;
 const REFRESH: Duration = Duration::from_secs(60);
+/// How often the reports of interposed services are passed on.
+const RELAY: Duration = Duration::from_millis(250);
 
 /// One migrated service, as kept on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +115,7 @@ pub struct Remediator {
     brokered: broadcast::Sender<Brokered>,
     reports: watch::Sender<Vec<Observation>>,
     commanded: Notify,
+    resumed: watch::Sender<bool>,
 }
 
 impl Remediator {
@@ -129,10 +132,16 @@ impl Remediator {
             brokered: broadcast::Sender::new(4096),
             reports: watch::Sender::default(),
             commanded: Notify::new(),
+            resumed: watch::Sender::new(false),
         }
     }
 
-    /// Every handshake made with any of the proxies from now on.
+    /// True once every saved migration has been put back, so a probe sees what clients get.
+    pub fn resumed(&self) -> watch::Receiver<bool> {
+        self.resumed.subscribe()
+    }
+
+    /// Every handshake made with any of the proxies, or reported by a shim, from now on.
     pub fn brokered(&self) -> broadcast::Receiver<Brokered> {
         self.brokered.subscribe()
     }
@@ -155,25 +164,73 @@ impl Remediator {
     /// An expired scope allows nothing new, but undoes nothing either: otherwise keeping the
     /// agent from its control plane for long enough would be a way to downgrade a service.
     pub async fn run(&self) -> io::Result<()> {
+        self.run_until_shutdown(None).await
+    }
+
+    /// Runs until shutdown, finishing the current reconciliation pass first.
+    pub async fn run_until_shutdown(
+        &self,
+        shutdown: Option<watch::Receiver<bool>>,
+    ) -> io::Result<()> {
+        tokio::select! {
+            result = self.reconcile(shutdown) => result,
+            () = self.relay() => unreachable!("relays until stopped"),
+        }
+    }
+
+    /// Passes on the handshakes that the shims of interposed services report, as a proxy does.
+    async fn relay(&self) {
+        let mut relay = Relay::default();
+        loop {
+            // A command holds the lock for as long as a restart takes. Reports wait in their files.
+            if let Ok(migrations) = self.migrations.try_lock() {
+                let interposed = migrations.iter().filter_map(|(port, migration)| {
+                    Some((*port, migration.record.interposed.as_ref()?))
+                });
+                relay.follow(interposed);
+            }
+            for brokered in relay.read() {
+                // No one may be listening.
+                let _ = self.brokered.send(brokered);
+            }
+            sleep(RELAY).await;
+        }
+    }
+
+    async fn reconcile(&self, mut shutdown: Option<watch::Receiver<bool>>) -> io::Result<()> {
         let mut scopes = self.scopes.clone();
         let mut migrations = self.migrations.lock().await;
+
         for record in self.read()? {
-            let proxy = None;
-            migrations.insert(record.port(), Migration { record, proxy });
+            migrations.insert(
+                record.port(),
+                Migration {
+                    record,
+                    proxy: None,
+                },
+            );
         }
+
         loop {
             self.withdraw(&mut migrations).await;
+
             let mut reports = vec![];
             for (port, migration) in migrations.iter_mut() {
                 let problem = self.look_after(migration).await.err();
                 if let Some(error) = &problem {
                     error!(port, %error, "clients may not get what the state promises");
                 }
-                let problem = problem.map(|e| e.to_string());
-                reports.extend(self.report(&migration.record, problem));
+                reports.extend(self.report(&migration.record, problem.map(|e| e.to_string())));
             }
+
             self.reports.send_replace(reports);
+            self.resumed.send_replace(true);
             drop(migrations);
+
+            if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Ok(());
+            }
+
             tokio::select! {
                 changed = scopes.changed() => {
                     if changed.is_err() {
@@ -182,11 +239,21 @@ impl Remediator {
                 }
                 () = self.commanded.notified() => {}
                 () = sleep(REFRESH) => {}
+                () = async {
+                    match shutdown.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Ok(());
+                }
             }
+
             migrations = self.migrations.lock().await;
         }
     }
-
     /// Puts right what is not as it should be, such as rules that other software has flushed, or a
     /// proxy that is not running since a restart. An error says what clients may get instead.
     async fn look_after(&self, migration: &mut Migration) -> Result<(), Error> {
@@ -363,8 +430,14 @@ impl Remediator {
         if current != goal.from && current != goal.to {
             return Err(format!("the service is {current}, not {}", goal.from).into());
         }
+        // Allowing classical clients again is a command of its own, never a side effect.
         let strict = existing.is_some_and(|m| m.record.non_downgradable);
-        if strict && !goal.non_downgradable && goal.to >= current {
+        if strict && goal.to < current {
+            return Err(
+                "the service is non-downgradable: allow classical clients before going back".into(),
+            );
+        }
+        if strict && !goal.non_downgradable && goal.to > current {
             return Err("the service is non-downgradable, which this command would undo".into());
         }
         if goal.to == State::Discovered {

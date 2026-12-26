@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use axum::{http::StatusCode, Extension, Json};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use sentinella_types::remediation::{Remediation, State};
 
 use crate::auth::require_operator;
 use crate::auth::token::AuthClaims;
-use crate::errors::{ApiError, ApiPath};
+use crate::errors::{ApiError, ApiJson, ApiPath};
+use crate::remediator::Remediator;
 use crate::store::EstateStore;
 
 #[derive(Serialize)]
@@ -19,56 +20,55 @@ pub struct RemediationsPage {
 
 /// `GET /api/remediations` — `{items, next_cursor}`.
 pub async fn get_remediations(
+    _claims: AuthClaims,
     Extension(store): Extension<Arc<dyn EstateStore>>,
-) -> Json<RemediationsPage> {
-    Json(RemediationsPage {
-        items: store.remediations(),
+) -> Result<Json<RemediationsPage>, (StatusCode, Json<ApiError>)> {
+    Ok(Json(RemediationsPage {
+        items: store.remediations().await?,
         next_cursor: None,
-    })
+    }))
 }
 
-// TODO(Day 3+): replace fixture-backed state transitions with calls into
-// Mainak's orchestrator. These currently compute the "as if" result without
-// persisting anything.
+type Answer = Result<Json<Remediation>, (StatusCode, Json<ApiError>)>;
 
-/// `POST /api/remediations/:id/stage` — returns the updated `Remediation`.
+/// `POST /api/remediations/{id}/stage`. Each command answers once the agent has, with the state
+/// it left the service in, so the console never shows a migration that did not happen.
 pub async fn stage_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
-) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
+    Extension(remediator): Extension<Arc<dyn Remediator>>,
+) -> Answer {
     require_operator(&claims)?;
-    advance(id, State::Staged)
+    let done = remediator.stage(id, &claims.sub).await;
+    done.map(Json).map_err(|e| e.into_response())
 }
 
-/// `POST /api/remediations/:id/promote` — returns the updated `Remediation`.
+/// `POST /api/remediations/{id}/promote`: one step forward.
 pub async fn promote_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
-) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
+    Extension(remediator): Extension<Arc<dyn Remediator>>,
+) -> Answer {
     require_operator(&claims)?;
-    crate::fixtures::promote_remediation(id)
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError::not_found(format!("no valid promotion available for remediation {id}"))
-        })
+    let done = remediator.promote(id, &claims.sub).await;
+    done.map(Json).map_err(|e| e.into_response())
 }
 
-/// `POST /api/remediations/:id/rollback` — returns the updated `Remediation`.
-/// Rollback is an action, not a state of its own; it returns to the prior state.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackRequest {
+    /// Any state earlier than the current one.
+    pub to: State,
+}
+
+/// `POST /api/remediations/{id}/rollback` with `{"to": "<state>"}`.
 pub async fn rollback_remediation(
     ApiPath(id): ApiPath<Uuid>,
     claims: AuthClaims,
-) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
+    Extension(remediator): Extension<Arc<dyn Remediator>>,
+    ApiJson(body): ApiJson<RollbackRequest>,
+) -> Answer {
     require_operator(&claims)?;
-    crate::fixtures::rollback_remediation(id)
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError::not_found(format!("no valid rollback available for remediation {id}"))
-        })
-}
-
-fn advance(id: Uuid, to: State) -> Result<Json<Remediation>, (StatusCode, Json<ApiError>)> {
-    crate::fixtures::advance_remediation(id, to)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(format!("no remediation with id {id}")))
+    let done = remediator.rollback(id, body.to, &claims.sub).await;
+    done.map(Json).map_err(|e| e.into_response())
 }
