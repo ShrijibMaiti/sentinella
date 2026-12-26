@@ -493,6 +493,8 @@ mod tests {
 
         // Unauthenticated health requests must not expose service IDs.
         assert!(health.get("breaches").is_none());
+        assert!(health.get("services").is_none());
+        assert!(health.get("series").is_none());
 
         let (status, body) = request(Method::GET, "/api/findings/not-a-uuid", "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1276,6 +1278,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(value["status"].is_string());
         assert!(value.get("breaches").is_none());
+        assert!(value.get("services").is_none());
     }
 
     #[tokio::test]
@@ -1289,6 +1292,7 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(value.get("breaches").is_none());
+        assert!(value.get("services").is_none());
     }
 
     #[tokio::test]
@@ -1303,6 +1307,8 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(value["breaches"].is_array());
+        assert!(value["services"].is_object());
+        assert_eq!(value["series"].as_array().map(Vec::len), Some(30));
     }
 
     #[tokio::test]
@@ -1321,5 +1327,6 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(value.get("breaches").is_none());
+        assert!(value.get("services").is_none());
     }
 }

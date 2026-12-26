@@ -1,5 +1,6 @@
 pub mod credentials;
 pub mod password;
+pub mod prune;
 pub mod refresh_store;
 pub mod revocation;
 pub mod roles;

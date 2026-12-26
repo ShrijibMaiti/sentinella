@@ -15,7 +15,8 @@ export const useCoverage = () => useQuery(read('/api/coverage'))
 export const useGraph = () => useQuery(read('/api/estate/graph'))
 export const usePlanItems = () => useQuery({ ...read('/api/plan-items'), select: (page) => page.items })
 export const useRemediations = () => useQuery({ ...read('/api/remediations'), select: (page) => page.items })
-export const useHealth = () => useQuery({ ...read('/api/health'), refetchInterval: 30_000 })
+// The handshake figures are the gateway's, so they are read often.
+export const useHealth = () => useQuery({ ...read('/api/health'), refetchInterval: 5_000 })
 export const usePolicy = (serviceId) => useQuery(read(`/api/policy/${serviceId}`))
 export const useFinding = (id) => useQuery({ ...read(`/api/findings/${id}`), enabled: Boolean(id) })
 // The standalone gateway has no ledger and answers 501; asking again will not change that.

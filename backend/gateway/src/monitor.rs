@@ -1,6 +1,8 @@
+//! Handshake health over the last five minutes, kept as counts per ten seconds rather than as
+//! the handshakes themselves, so memory stays the same however fast handshakes arrive.
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sentinella_types::event::{HandshakeEvent, HandshakeFailure};
@@ -8,8 +10,11 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 pub const WINDOW_SECONDS: u64 = 300;
-const WINDOW: Duration = Duration::from_secs(WINDOW_SECONDS);
-const MIN_SAMPLE_SIZE: usize = 20;
+/// Handshakes are counted per this many seconds. The window is the interval now under way and
+/// the 29 before it, so it reaches back between 290 and 300 seconds.
+pub const STEP_SECONDS: i64 = 10;
+const STEPS: i64 = WINDOW_SECONDS as i64 / STEP_SECONDS;
+const MIN_SAMPLE_SIZE: u64 = 20;
 const SUCCESS_RATE_TARGET: f64 = 99.0;
 const P95_TARGET_MS: f64 = 100.0;
 
@@ -29,12 +34,26 @@ pub struct FailureCounts {
 pub struct ServiceHandshakeMetrics {
     pub total: u64,
     pub succeeded: u64,
+    /// Of `succeeded`, those whose key exchange used ML-KEM.
+    pub hybrid: u64,
     pub failed: FailureCounts,
     pub refused: u64,
     pub success_rate: Option<f64>,
+    pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
     pub sample_count: u64,
     pub enough_data: bool,
+    pub last_at: Option<DateTime<Utc>>,
+}
+
+/// Handshakes in one ten-second interval, for the console's chart.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Interval {
+    pub start: DateTime<Utc>,
+    pub classical: u64,
+    pub hybrid: u64,
+    pub refused: u64,
+    pub failed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -42,20 +61,138 @@ pub struct HandshakeMetrics {
     pub window_seconds: u64,
     pub total: u64,
     pub succeeded: u64,
+    pub hybrid: u64,
     pub failed: FailureCounts,
     pub refused: u64,
     pub success_rate: Option<f64>,
+    pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
     pub slo: SloTargets,
+    /// Only signed-in callers see these, through the health response.
     #[serde(skip)]
     pub services: BTreeMap<Uuid, ServiceHandshakeMetrics>,
+    #[serde(skip)]
+    pub series: Vec<Interval>,
     pub window_complete: bool,
     pub dropped_events: u64,
 }
 
+/// Latencies in microseconds, counted in buckets no wider than 1/128 of the values they hold.
+/// A percentile is the largest latency seen in the bucket it falls in: never below the exact
+/// nearest-rank value, and at most 0.8% above it.
+#[derive(Debug, Clone, Default)]
+struct Latencies(BTreeMap<u32, (u64, u64)>);
+
+impl Latencies {
+    const SUB: u64 = 128;
+
+    fn bucket(us: u64) -> u32 {
+        if us < Self::SUB {
+            return us as u32;
+        }
+        let shift = 63 - us.leading_zeros() - 7;
+        let top = us >> shift;
+        ((u64::from(shift) + 1) * Self::SUB + (top - Self::SUB)) as u32
+    }
+
+    fn add(&mut self, us: u64) {
+        let (count, max) = self.0.entry(Self::bucket(us)).or_default();
+        *count += 1;
+        *max = (*max).max(us);
+    }
+
+    fn merge(&mut self, other: &Latencies) {
+        for (&bucket, &(count, max)) in &other.0 {
+            let (mine, my_max) = self.0.entry(bucket).or_default();
+            *mine += count;
+            *my_max = (*my_max).max(max);
+        }
+    }
+
+    /// Nearest rank: the value at rank ceil(p/100 * n), in milliseconds.
+    fn percentile_ms(&self, p: u64) -> Option<f64> {
+        let n: u64 = self.0.values().map(|(count, _)| count).sum();
+        let rank = (p * n).div_ceil(100).max(1);
+        let mut seen = 0;
+        for &(count, max) in self.0.values() {
+            seen += count;
+            if seen >= rank {
+                return Some(max as f64 / 1_000.0);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Counts {
+    classical: u64,
+    hybrid: u64,
+    refused: u64,
+    failed: FailureCounts,
+    latencies: Latencies,
+    last_at: Option<DateTime<Utc>>,
+}
+
+impl Counts {
+    fn add(&mut self, event: &HandshakeEvent) {
+        self.last_at = self.last_at.max(Some(event.at));
+        if event.success {
+            // The same test the console applies to a group name.
+            match event.group.as_deref() {
+                Some(group) if group.to_ascii_lowercase().contains("mlkem") => self.hybrid += 1,
+                _ => self.classical += 1,
+            }
+            self.latencies.add(event.latency_us);
+            return;
+        }
+        match event.failure {
+            Some(HandshakeFailure::Refused) => self.refused += 1,
+            Some(HandshakeFailure::Client) => self.failed.client += 1,
+            Some(HandshakeFailure::Service) => self.failed.service += 1,
+            None => {
+                // The shared event contract requires a failure category
+                // whenever success is false.
+                debug_assert!(false, "failed handshake has no failure category");
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Counts) {
+        self.classical += other.classical;
+        self.hybrid += other.hybrid;
+        self.refused += other.refused;
+        self.failed.client += other.failed.client;
+        self.failed.service += other.failed.service;
+        self.latencies.merge(&other.latencies);
+        self.last_at = self.last_at.max(other.last_at);
+    }
+
+    fn metrics(&self) -> ServiceHandshakeMetrics {
+        let succeeded = self.classical + self.hybrid;
+        // Refused handshakes are intentionally excluded from the SLO denominator.
+        let sample_count = succeeded + self.failed.client + self.failed.service;
+        ServiceHandshakeMetrics {
+            total: sample_count + self.refused,
+            succeeded,
+            hybrid: self.hybrid,
+            failed: self.failed,
+            refused: self.refused,
+            success_rate: (sample_count > 0)
+                .then(|| succeeded as f64 / sample_count as f64 * 100.0),
+            p50_ms: self.latencies.percentile_ms(50),
+            p95_ms: self.latencies.percentile_ms(95),
+            sample_count,
+            enough_data: sample_count >= MIN_SAMPLE_SIZE,
+            last_at: self.last_at,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct MonitorState {
-    events: VecDeque<HandshakeEvent>,
+    /// Per service, the intervals that saw a handshake, oldest first, by the start of each.
+    services: HashMap<Uuid, VecDeque<(i64, Counts)>>,
     dropped_events: u64,
     incomplete_until: Option<DateTime<Utc>>,
 }
@@ -65,6 +202,14 @@ pub struct HandshakeMonitor {
     state: Mutex<MonitorState>,
 }
 
+fn step_start(at: DateTime<Utc>) -> i64 {
+    at.timestamp().div_euclid(STEP_SECONDS) * STEP_SECONDS
+}
+
+fn first_step(now: DateTime<Utc>) -> i64 {
+    step_start(now) - (STEPS - 1) * STEP_SECONDS
+}
+
 impl HandshakeMonitor {
     pub fn new() -> Self {
         Self::default()
@@ -72,15 +217,23 @@ impl HandshakeMonitor {
 
     pub fn record(&self, event: &HandshakeEvent) {
         let now = Utc::now();
-        let cutoff = now - chrono::Duration::from_std(WINDOW).expect("valid window");
-
+        // Neither one from before the window nor one dated in the future counts.
+        if event.at > now || event.at.timestamp() < first_step(now) {
+            return;
+        }
+        let start = step_start(event.at);
         let mut state = self.state.lock().expect("handshake monitor poisoned");
-
         Self::prune(&mut state, now);
-
-        // Do not retain events that are already outside the rolling window.
-        if event.at >= cutoff && event.at <= now {
-            state.events.push_back(event.clone());
+        let steps = state.services.entry(event.service_id).or_default();
+        // Handshakes nearly always arrive in order, so the interval is almost always the last.
+        let position = steps.iter().rposition(|(s, _)| *s <= start);
+        match position {
+            Some(i) if steps[i].0 == start => steps[i].1.add(event),
+            _ => {
+                let mut counts = Counts::default();
+                counts.add(event);
+                steps.insert(position.map_or(0, |i| i + 1), (start, counts));
+            }
         }
     }
 
@@ -90,7 +243,7 @@ impl HandshakeMonitor {
 
         state.dropped_events = state.dropped_events.saturating_add(count);
 
-        let until = now + chrono::Duration::from_std(WINDOW).expect("valid window");
+        let until = now + chrono::Duration::seconds(WINDOW_SECONDS as i64);
         state.incomplete_until = Some(
             state
                 .incomplete_until
@@ -99,9 +252,13 @@ impl HandshakeMonitor {
     }
 
     fn prune(state: &mut MonitorState, now: DateTime<Utc>) {
-        let cutoff = now - chrono::Duration::from_std(WINDOW).expect("valid window");
-
-        state.events.retain(|event| event.at >= cutoff);
+        let first = first_step(now);
+        state.services.retain(|_, steps| {
+            while steps.front().is_some_and(|(start, _)| *start < first) {
+                steps.pop_front();
+            }
+            !steps.is_empty()
+        });
 
         if state.incomplete_until.is_some_and(|until| now >= until) {
             state.incomplete_until = None;
@@ -116,33 +273,53 @@ impl HandshakeMonitor {
         let mut state = self.state.lock().expect("handshake monitor poisoned");
         Self::prune(&mut state, now);
 
-        let mut grouped: HashMap<Uuid, Vec<&HandshakeEvent>> = HashMap::new();
-
-        for event in &state.events {
-            grouped.entry(event.service_id).or_default().push(event);
-        }
-
-        let services: BTreeMap<Uuid, ServiceHandshakeMetrics> = grouped
-            .into_iter()
-            .map(|(service_id, events)| (service_id, calculate_metrics(&events)))
+        let first = first_step(now);
+        let mut series: Vec<Interval> = (0..STEPS)
+            .map(|i| Interval {
+                start: DateTime::from_timestamp(first + i * STEP_SECONDS, 0).unwrap_or(now),
+                classical: 0,
+                hybrid: 0,
+                refused: 0,
+                failed: 0,
+            })
             .collect();
-
-        let all_events: Vec<&HandshakeEvent> = state.events.iter().collect();
-        let aggregate = calculate_metrics(&all_events);
+        let mut all = Counts::default();
+        let mut services = BTreeMap::new();
+        for (service_id, steps) in &state.services {
+            let mut counts = Counts::default();
+            for (start, step) in steps {
+                counts.merge(step);
+                if let Some(interval) = usize::try_from((start - first) / STEP_SECONDS)
+                    .ok()
+                    .and_then(|i| series.get_mut(i))
+                {
+                    interval.classical += step.classical;
+                    interval.hybrid += step.hybrid;
+                    interval.refused += step.refused;
+                    interval.failed += step.failed.client + step.failed.service;
+                }
+            }
+            all.merge(&counts);
+            services.insert(*service_id, counts.metrics());
+        }
+        let aggregate = all.metrics();
 
         HandshakeMetrics {
             window_seconds: WINDOW_SECONDS,
             total: aggregate.total,
             succeeded: aggregate.succeeded,
+            hybrid: aggregate.hybrid,
             failed: aggregate.failed,
             refused: aggregate.refused,
             success_rate: aggregate.success_rate,
+            p50_ms: aggregate.p50_ms,
             p95_ms: aggregate.p95_ms,
             slo: SloTargets {
                 success_rate: SUCCESS_RATE_TARGET,
                 p95_ms: P95_TARGET_MS,
             },
             services,
+            series,
             window_complete: state.incomplete_until.is_none(),
             dropped_events: state.dropped_events,
         }
@@ -167,62 +344,6 @@ impl HandshakeMonitor {
     }
 }
 
-fn calculate_metrics(events: &[&HandshakeEvent]) -> ServiceHandshakeMetrics {
-    let mut total = 0_u64;
-    let mut succeeded = 0_u64;
-    let mut failed = FailureCounts::default();
-    let mut refused = 0_u64;
-    let mut successful_latencies = Vec::new();
-
-    for event in events {
-        total += 1;
-
-        if event.success {
-            succeeded += 1;
-            successful_latencies.push(event.latency_us);
-            continue;
-        }
-
-        match event.failure {
-            Some(HandshakeFailure::Refused) => refused += 1,
-            Some(HandshakeFailure::Client) => failed.client += 1,
-            Some(HandshakeFailure::Service) => failed.service += 1,
-            None => {
-                // The shared event contract requires a failure category
-                // whenever success is false.
-                debug_assert!(false, "failed handshake has no failure category");
-            }
-        }
-    }
-
-    // Refused events are intentionally excluded from the SLO denominator.
-    let sample_count = succeeded + failed.client + failed.service;
-    let enough_data = sample_count >= MIN_SAMPLE_SIZE as u64;
-
-    let success_rate = (sample_count > 0).then(|| succeeded as f64 / sample_count as f64 * 100.0);
-
-    successful_latencies.sort_unstable();
-
-    // Nearest-rank percentile: rank = ceil(0.95 * n).
-    let p95_ms = if successful_latencies.is_empty() {
-        None
-    } else {
-        let rank = (95 * successful_latencies.len()).div_ceil(100);
-        Some(successful_latencies[rank - 1] as f64 / 1_000.0)
-    };
-
-    ServiceHandshakeMetrics {
-        total,
-        succeeded,
-        failed,
-        refused,
-        success_rate,
-        p95_ms,
-        sample_count,
-        enough_data,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +365,90 @@ mod tests {
             latency_us,
             failure,
         }
+    }
+
+    #[test]
+    fn percentiles_are_never_below_the_exact_value_and_close_to_it() {
+        let mut latencies = Latencies::default();
+        let mut exact: Vec<u64> = (0..5_000u64).map(|i| (i * 7_919) % 400_000 + 1).collect();
+        for &us in &exact {
+            latencies.add(us);
+        }
+        exact.sort_unstable();
+        for p in [50, 90, 95, 99, 100] {
+            let rank = (p * exact.len() as u64).div_ceil(100) as usize;
+            let want = exact[rank - 1] as f64 / 1_000.0;
+            let got = latencies.percentile_ms(p).unwrap();
+            assert!(
+                got >= want && got <= want * (1.0 + 1.0 / 128.0),
+                "p{p}: {got} vs {want}"
+            );
+        }
+        assert_eq!(Latencies::default().percentile_ms(95), None);
+        // The largest latency still has a bucket.
+        latencies.add(u64::MAX);
+        assert_eq!(
+            latencies.percentile_ms(100),
+            Some(u64::MAX as f64 / 1_000.0)
+        );
+    }
+
+    #[test]
+    fn counts_per_interval_and_by_key_exchange() {
+        let monitor = HandshakeMonitor::new();
+        let now = Utc::now();
+        let service = Uuid::new_v4();
+        let hybrid = |at| HandshakeEvent {
+            group: Some("X25519MLKEM768".into()),
+            ..event(service, at, true, 1_000, None)
+        };
+        monitor.record(&hybrid(now));
+        monitor.record(&hybrid(now - ChronoDuration::seconds(STEP_SECONDS)));
+        monitor.record(&event(service, now, true, 2_000, None));
+        monitor.record(&event(
+            service,
+            now,
+            false,
+            0,
+            Some(HandshakeFailure::Service),
+        ));
+        // Out of order, in an interval before the others.
+        monitor.record(&event(
+            service,
+            now - ChronoDuration::seconds(3 * STEP_SECONDS),
+            false,
+            0,
+            Some(HandshakeFailure::Refused),
+        ));
+
+        let metrics = monitor.snapshot_at(now);
+        assert_eq!(metrics.series.len(), 30);
+        let last = metrics.series.last().unwrap();
+        assert_eq!((last.hybrid, last.classical, last.failed), (1, 1, 1));
+        assert_eq!(metrics.series[28].hybrid, 1);
+        assert_eq!(metrics.series[26].refused, 1);
+        let total: u64 = metrics
+            .series
+            .iter()
+            .map(|i| i.classical + i.hybrid + i.refused + i.failed)
+            .sum();
+        assert_eq!(total, metrics.total);
+        let s = &metrics.services[&service];
+        assert_eq!((s.total, s.hybrid, s.succeeded), (5, 2, 3));
+        assert_eq!(s.last_at, Some(now));
+        assert_eq!(s.p50_ms, Some(1.0));
+    }
+
+    #[test]
+    fn memory_is_one_entry_per_interval_however_many_handshakes() {
+        let monitor = HandshakeMonitor::new();
+        let now = Utc::now();
+        let service = Uuid::new_v4();
+        for i in 0..50_000u64 {
+            monitor.record(&event(service, now, true, 1_000 + i % 50, None));
+        }
+        let state = monitor.state.lock().unwrap();
+        assert_eq!(state.services[&service].len(), 1);
     }
 
     #[test]
