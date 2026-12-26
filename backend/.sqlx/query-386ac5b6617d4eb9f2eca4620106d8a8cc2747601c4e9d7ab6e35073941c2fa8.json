@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE findings SET risk_rationale = $1 WHERE id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "386ac5b6617d4eb9f2eca4620106d8a8cc2747601c4e9d7ab6e35073941c2fa8"
+}

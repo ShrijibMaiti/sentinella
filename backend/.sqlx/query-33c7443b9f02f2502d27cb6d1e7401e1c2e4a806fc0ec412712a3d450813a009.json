@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT risk_level, remediation_class FROM findings WHERE id = $1",
+  "query": "SELECT risk_level, risk_rationale, remediation_class FROM findings WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -16,6 +16,17 @@
       },
       {
         "ordinal": 1,
+        "name": "risk_rationale",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "findings",
+            "name": "risk_rationale"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
         "name": "remediation_class",
         "type_info": "Text",
         "origin": {
@@ -33,8 +44,9 @@
     },
     "nullable": [
       true,
+      true,
       true
     ]
   },
-  "hash": "c7d0fa751fa7fbb61d3414d02c3ed3aa839db0964ae15adc7399a08f3ad8414b"
+  "hash": "33c7443b9f02f2502d27cb6d1e7401e1c2e4a806fc0ec412712a3d450813a009"
 }

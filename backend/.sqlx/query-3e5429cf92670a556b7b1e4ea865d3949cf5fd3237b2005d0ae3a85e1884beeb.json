@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE findings SET risk_level = $1, risk_rationale = $2, remediation_class = $3 WHERE id = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e5429cf92670a556b7b1e4ea865d3949cf5fd3237b2005d0ae3a85e1884beeb"
+}

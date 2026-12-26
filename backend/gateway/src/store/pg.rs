@@ -45,7 +45,7 @@ macro_rules! select_findings {
     ($rest:literal) => {
         concat!(
             "SELECT id, host_id, service_id, primitive, parameter, usage, location, how_found, ",
-            "risk_level, remediation_class FROM findings ",
+            "risk_level, remediation_class, risk_rationale FROM findings ",
             $rest
         )
     };
@@ -206,12 +206,10 @@ impl EstateStore for PgEstateStore {
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
-        // shortcut: no rationale until the scorer's reason is stored (Mainak's risk_rationale
-        // column); read it here once that lands.
         row.map(|row| {
             Ok(FindingDetail {
                 finding: finding(&row)?,
-                risk_rationale: None,
+                risk_rationale: row.try_get("risk_rationale")?,
             })
         })
         .transpose()
@@ -290,13 +288,13 @@ mod tests {
         exec(
             &pool,
             "INSERT INTO findings (id, host_id, service_id, primitive, parameter, usage, \
-             location, how_found, risk_level, remediation_class, last_seen) VALUES \
+             location, how_found, risk_level, risk_rationale, remediation_class, last_seen) VALUES \
              ('00000000-0000-0000-0000-00000000000b', '00000000-0000-0000-0000-000000000001', \
               '00000000-0000-0000-0000-000000000003', 'rsa', '2048', 'signature', 'web.test:443', \
-              'active_probe', 'critical', 'proxy', now() - interval '5 minutes'), \
+              'active_probe', 'critical', 'too short', 'proxy', now() - interval '5 minutes'), \
              ('00000000-0000-0000-0000-00000000000a', '00000000-0000-0000-0000-000000000001', \
               NULL, 'ecdsa', NULL, 'signature', '/etc/ssl/key.pem', 'static_scan', NULL, NULL, \
-              now() - interval '1 minute')",
+              NULL, now() - interval '1 minute')",
         )
         .await;
         exec(&pool, "INSERT INTO remediations (id, service_id, class, state) VALUES \
@@ -355,6 +353,9 @@ mod tests {
 
         let detail = store.finding_detail(rest[0].id).await.unwrap().unwrap();
         assert_eq!(detail.finding, rest[0]);
+        assert_eq!(detail.risk_rationale.as_deref(), Some("too short"));
+        let unscored = store.finding_detail(first[0].id).await.unwrap().unwrap();
+        assert_eq!(unscored.risk_rationale, None);
         assert_eq!(store.finding_detail(Uuid::nil()).await.unwrap(), None);
 
         let summary = store.finding_summary().await.unwrap();
