@@ -147,6 +147,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         shutdown_rx.clone(),
     ));
 
+    // Sign-in rows that can no longer matter go, hourly.
+    tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut hourly = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+            loop {
+                hourly.tick().await;
+                match gateway::auth::prune::prune(&pool).await {
+                    Ok((0, 0)) => {}
+                    Ok((families, tokens)) => {
+                        info!(families, tokens, "deleted expired sign-in rows")
+                    }
+                    Err(error) => warn!(%error, "cannot delete expired sign-in rows"),
+                }
+            }
+        }
+    });
+
     // Migration events go out on the console's stream.
     let (migration_events, _migration_rx) = broadcast::channel(4096);
 

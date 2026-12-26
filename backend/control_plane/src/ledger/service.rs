@@ -106,18 +106,24 @@ impl LedgerService {
         }
         let leaf = serde_json::to_vec(event)?;
 
-        // shortcut: copies every leaf hash per append, which is nothing at this scale; sign
-        // without the copy if the ledger reaches millions of entries.
-        let (index, mut tree) = {
-            let ledger = self.ledger();
-            (ledger.entries.len(), ledger.tree.clone())
+        // The leaf joins the tree now, so the new head can be signed without copying the tree.
+        // Proofs are made at the served head's size, so no reader sees it until it is stored.
+        let (index, head) = {
+            let mut ledger = self.ledger();
+            let index = ledger.entries.len();
+            ledger.tree.append(&leaf);
+            match sign(&ledger.tree, &self.key) {
+                Ok(head) => (index, head),
+                Err(error) => {
+                    ledger.tree.truncate(index);
+                    return Err(error);
+                }
+            }
         };
-        tree.append(&leaf);
-        let head = sign(&tree, &self.key)?;
 
         // Postgres keeps microseconds; trim now so the time served matches the time stored.
         let recorded_at = Utc::now().trunc_subsecs(6);
-        sqlx::query(
+        let stored = sqlx::query(
             "INSERT INTO ledger_entries (idx, id, leaf, recorded_at) VALUES ($1, $2, $3, $4)",
         )
         .bind(i64::try_from(index)?)
@@ -125,10 +131,13 @@ impl LedgerService {
         .bind(&leaf)
         .bind(recorded_at)
         .execute(&self.pool)
-        .await?;
+        .await;
+        if let Err(error) = stored {
+            self.ledger().tree.truncate(index);
+            return Err(error.into());
+        }
 
         let mut ledger = self.ledger();
-        ledger.tree = tree;
         ledger.by_id.insert(id, index);
         ledger.entries.push(LedgerEntry {
             id,
@@ -166,7 +175,10 @@ impl LedgerStore for LedgerService {
         let &index = ledger.by_id.get(&id).ok_or(LedgerError::NotFound)?;
         let proof = ledger
             .tree
-            .prove(index, ledger.tree.len())
+            .prove(
+                index,
+                usize::try_from(ledger.head.tree_size).unwrap_or(usize::MAX),
+            )
             .ok_or(LedgerError::NotFound)?;
         Ok(InclusionProof {
             leaf_index: index as u64,

@@ -2,10 +2,9 @@ import { Activity, BookLock, GitPullRequestArrow } from 'lucide-react'
 import { Link } from 'react-router'
 import { LIFECYCLE, RISKS, STATE_LABEL, cryptoShare, cryptoState, riskCounts, serviceRows } from '../../lib/estate.js'
 import { ago, latency, percent } from '../../lib/format.js'
-import { summarize } from '../../lib/handshakes.js'
 import { HandshakeChart, ShareBar } from '../charts.jsx'
 import { useCoverage, useEstate, useFindings, useGraph, useLedger, useRemediations } from '../data.js'
-import { useLive } from '../liveContext.js'
+import { useHandshakes, useLive } from '../liveContext.js'
 import { Empty, Loaded, Node, PageHead, Skeleton, StateChip, Well } from '../ui.jsx'
 
 function Cell({ label, to, children }) {
@@ -98,8 +97,8 @@ function StateStrip() {
 }
 
 function Handshakes() {
-  const { events, now, status } = useLive()
-  const s = summarize(events)
+  const { status } = useLive()
+  const s = useHandshakes()
   return (
     <Node icon={Activity} title="Live handshakes" aside="last 5 minutes · from agents" bodyClassName="space-y-4 p-4">
       <dl className="grid grid-cols-2 gap-px overflow-hidden rounded bg-line sm:grid-cols-4">
@@ -115,7 +114,7 @@ function Handshakes() {
           </div>
         ))}
       </dl>
-      <HandshakeChart events={events} now={now} />
+      <HandshakeChart series={s.series} />
       {s.total === 0 && (
         <p className="text-sm leading-relaxed text-muted">
           {status === 'paused'
