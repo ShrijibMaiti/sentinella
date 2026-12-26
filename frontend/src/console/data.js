@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { useEffect, useSyncExternalStore } from 'react'
 import { api, getSession, onSessionChange } from '../api/client.js'
-import { verifyEntry } from '../lib/verifyInclusion.js'
+import { keyFingerprint, verifyEntry } from '../lib/verifyInclusion.js'
 
 export const useSession = () => useSyncExternalStore(onSessionChange, getSession)
 
@@ -20,16 +20,27 @@ export const usePolicy = (serviceId) => useQuery(read(`/api/policy/${serviceId}`
 export const useFinding = (id) => useQuery({ ...read(`/api/findings/${id}`), enabled: Boolean(id) })
 // The standalone gateway has no ledger and answers 501; asking again will not change that.
 export const useLedger = () => useQuery({ ...read('/api/ledger'), retry: false })
-// shortcut: the key comes from the gateway it vouches for, so this shows the ledger is consistent, not
-// who signed it; build the key into the console, or show its fingerprint to compare, before relying on it.
-export const useLedgerKey = () => useQuery({ ...read('/api/ledger/public-key'), staleTime: Infinity })
+// The gateway serves the key it vouches for, so only a key built into the console says who signed.
+const PINNED = import.meta.env.VITE_LEDGER_KEY_SHA256?.toLowerCase().replace(/[^0-9a-f]/g, '') || null
+
+/** The ledger's key, its fingerprint, and whether it is the key this console was built to trust. */
+export const useLedgerKey = () =>
+  useQuery({
+    queryKey: ['/api/ledger/public-key'],
+    queryFn: async ({ signal }) => {
+      const key = await api('/api/ledger/public-key', { signal })
+      const fingerprint = await keyFingerprint(key)
+      return { ...key, fingerprint, pinned: PINNED !== null, trusted: PINNED === null || PINNED === fingerprint }
+    },
+    staleTime: Infinity,
+  })
 
 /** Checks one entry in the browser: its proof, against a tree head both signatures hold for. */
 export const useVerifiedEntry = (entry, key) =>
   useQuery({
     queryKey: ['verified', entry.id, entry.leaf],
     queryFn: async ({ signal }) => verifyEntry(entry, await api(`/api/ledger/${entry.id}/proof`, { signal }), key),
-    enabled: Boolean(key),
+    enabled: Boolean(key?.trusted),
     staleTime: Infinity,
   })
 

@@ -101,7 +101,7 @@ flowchart LR
 | Gateway REST API and live stream | 🚧 Runs inside the control plane; the stream carries real handshakes. Other routes read what the control plane stores in Postgres; findings come a page at a time, and coverage counts the hosts in scope seen in the last two hours. Operators sign in with Argon2id passwords, and sessions survive a restart |
 | Inventory store (Postgres) and risk scoring | ✅ Built and tested; discoveries are stored, and each finding gets a risk level |
 | CBOM (CycloneDX) export | 🚧 In development |
-| Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself |
+| Signed, append-only ledger with inclusion proofs | 🚧 Built and tested: stored in Postgres, which refuses changes and deletions, with a tree head signed by Ed25519 and ML-DSA-65 after each entry. Every command an agent answers is recorded, and the console checks each entry's proof and both signatures itself, against a key it can be built to pin |
 | Health monitor (handshake success rate and latency SLO) and OpenTelemetry traces | ✅ `/api/health` checks handshake success and latency against the SLO, with the services in breach for signed-in users. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export a span per brokered handshake, at INFO level |
 | Operator console | ✅ Built: every view reads the real estate. Each stored finding opens a remediation of its service, or a plan item when no agent can fix it, and commands act on those |
 | Automatic sorting into auto-fix, proxy or plan | ✅ Built and tested; runs on every stored finding, and agents detect keys held in hardware |
@@ -199,6 +199,10 @@ npm ci
 npm run dev                      # http://localhost:5173, /api forwarded to the gateway on :3000
 ```
 
+To pin the ledger's key, set `VITE_LEDGER_KEY_SHA256` to the `ledger_key` in the control plane's
+`control plane ready` line, before `npm run dev` or `npm run build`. Without it, the Ledger page shows
+the key's fingerprint for you to compare.
+
 The console is at http://localhost:5173/app. With `SENTINELLA_DEV_LOGINS=1` set on the control plane, sign in
 as `viewer`, `operator` or `admin`, each with the password `<name>-dev-pw`. Without it, add the people who
 may sign in, each a `viewer`, `operator` or `admin`:
@@ -248,7 +252,8 @@ The eBPF probe only reads memory. It cannot change or block a connection.
   rollback, and never on a `non_downgradable` service.
 - **Every command is on the record.** Each command an agent answers goes on a signed, append-only
   ledger with the operator who sent it, and the console checks each entry's proof and both
-  signatures itself.
+  signatures itself. Build it with `VITE_LEDGER_KEY_SHA256` set to the `ledger_key` the control
+  plane logs at startup, and it checks against no other key, so a gateway can't vouch for itself.
 - **Lost protection is reported.** Each minute the agent re-checks every service in `staged` or
   later and reports any it can no longer protect. A service that hasn't been reported for three
   minutes also counts as a problem.

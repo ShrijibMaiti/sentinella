@@ -83,7 +83,7 @@ function StateStrip() {
             <>
               <Figure>{open.length}</Figure>
               <p className="flex flex-wrap gap-x-3 font-mono text-[11px] text-muted">
-                {LIFECYCLE.slice(1).map((s) => (
+                {LIFECYCLE.map((s) => (
                   <span key={s}>
                     <span className="text-ink tabular-nums">{open.filter((r) => r.state === s).length}</span> {STATE_LABEL[s]}
                   </span>

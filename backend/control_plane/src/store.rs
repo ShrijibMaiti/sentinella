@@ -267,12 +267,10 @@ impl PgStore {
     ) -> Result<(), Error> {
         match (class, service) {
             (None, _) => {}
-            // shortcut: NOT EXISTS is not atomic, but one agent reports a finding at a time; add
-            // a unique index on plan_items(finding_id) if that changes.
             (Some(RemediationClass::Plan), _) | (Some(_), None) => {
                 sqlx::query(
-                    "INSERT INTO plan_items (finding_id) SELECT $1 \
-                     WHERE NOT EXISTS (SELECT 1 FROM plan_items WHERE finding_id = $1)",
+                    "INSERT INTO plan_items (finding_id) VALUES ($1) \
+                     ON CONFLICT (finding_id) DO NOTHING",
                 )
                 .bind(finding)
                 .execute(&self.pool)
